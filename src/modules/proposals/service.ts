@@ -2,6 +2,8 @@ import { prisma } from '../../db/prisma.js';
 import { geminiProvider } from '../../integrations/ai/gemini.js';
 import { keyPool } from '../../services/keyPool.js';
 import { logger } from '../../services/logger.js';
+import { env } from '../../config/bootstrap.js';
+import { emailService } from '../email/service.js';
 
 export interface ProposalItem {
   item: string;
@@ -17,6 +19,106 @@ export interface CreateProposalInput {
   items: ProposalItem[];
   notes?: string;
   validUntil?: Date;
+}
+
+const esc = (v: unknown) =>
+  String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
+
+/** Several ready-made service packages so auto-generated proposals vary instead of repeating. */
+const PACKAGE_TEMPLATES: Array<{ title: string; summary: string; items: ProposalItem[] }> = [
+  {
+    title: 'Website & Online Booking Revamp for {{name}}',
+    summary:
+      'A fast, mobile-first website with online enquiry/booking so {{name}} converts more visitors in {{city}} into paying clients.',
+    items: [
+      { item: 'Modern responsive website (up to 6 pages)', qty: 1, rate: 600 },
+      { item: 'Enquiry / booking forms + WhatsApp button', qty: 1, rate: 150 },
+      { item: 'Basic on-page SEO & speed optimisation', qty: 1, rate: 200 },
+    ],
+  },
+  {
+    title: 'Local SEO & Google Maps Growth Plan for {{name}}',
+    summary:
+      'Rank {{name}} higher on Google Maps in {{city}} with profile optimisation, review growth and local citations.',
+    items: [
+      { item: 'Google Business Profile optimisation', qty: 1, rate: 200 },
+      { item: 'Local SEO & citations setup', qty: 1, rate: 300 },
+      { item: 'Monthly review & ranking management', qty: 3, rate: 150 },
+    ],
+  },
+  {
+    title: 'Meta Ads & Lead Funnel for {{name}}',
+    summary:
+      'Pixel tracking, retargeting and a lead-generation funnel to bring qualified enquiries to {{name}} every week.',
+    items: [
+      { item: 'Meta Pixel + conversion tracking setup', qty: 1, rate: 150 },
+      { item: 'Ad creatives & campaign build', qty: 1, rate: 350 },
+      { item: 'Monthly ad management & reporting', qty: 3, rate: 250 },
+    ],
+  },
+  {
+    title: 'WhatsApp Sales Automation for {{name}}',
+    summary:
+      'Turn WhatsApp into a sales channel for {{name}}: catalogue, instant replies and automated follow-ups.',
+    items: [
+      { item: 'WhatsApp catalogue & quick-reply setup', qty: 1, rate: 250 },
+      { item: 'Automated follow-up flows', qty: 1, rate: 300 },
+      { item: 'Team training & handover', qty: 1, rate: 100 },
+    ],
+  },
+  {
+    title: 'Complete Digital Presence Package for {{name}}',
+    summary:
+      'Website, local SEO and ads in one package, built to grow {{name}} in {{city}} with a clear monthly plan.',
+    items: [
+      { item: 'Brand-ready website', qty: 1, rate: 700 },
+      { item: 'Local SEO & Maps optimisation', qty: 1, rate: 300 },
+      { item: 'Social & ads kickoff campaign', qty: 1, rate: 400 },
+    ],
+  },
+];
+
+function randomPackage(lead: { name: string; city?: string | null }) {
+  const tpl = PACKAGE_TEMPLATES[Math.floor(Math.random() * PACKAGE_TEMPLATES.length)];
+  const fill = (t: string) => t.replace(/{{name}}/g, lead.name).replace(/{{city}}/g, lead.city || 'your area');
+  // small random price variation so proposals are not identical
+  const factor = 0.9 + Math.random() * 0.3;
+  return {
+    title: fill(tpl.title),
+    notes: fill(tpl.summary),
+    items: tpl.items.map((it) => ({ ...it, rate: Math.round((it.rate * factor) / 10) * 10 })),
+  };
+}
+
+function buildProposalEmail(opts: {
+  leadName: string;
+  title: string;
+  currency: string;
+  items: ProposalItem[];
+  total: number;
+  notes?: string | null;
+  link: string;
+}) {
+  const rows = opts.items
+    .map(
+      (it) =>
+        `<tr><td style="padding:8px 0;border-bottom:1px solid #eee">${esc(it.item)}</td>` +
+        `<td style="padding:8px 0;border-bottom:1px solid #eee;text-align:right">${it.qty} × ${opts.currency} ${Number(it.rate).toLocaleString()}</td></tr>`
+    )
+    .join('');
+  const html =
+    `<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#111">` +
+    `<p>Hi ${esc(opts.leadName)},</p>` +
+    `<p>We prepared a proposal for you: <strong>${esc(opts.title)}</strong>.</p>` +
+    (opts.notes ? `<p style="color:#444">${esc(opts.notes)}</p>` : '') +
+    `<table style="width:100%;border-collapse:collapse;font-size:14px">${rows}` +
+    `<tr><td style="padding:10px 0;font-weight:bold">Total</td><td style="padding:10px 0;text-align:right;font-weight:bold">${opts.currency} ${opts.total.toLocaleString()}</td></tr></table>` +
+    `<p style="margin:24px 0"><a href="${esc(opts.link)}" style="background:#111;color:#fff;padding:12px 22px;border-radius:8px;text-decoration:none;display:inline-block">View &amp; accept proposal</a></p>` +
+    `<p style="font-size:12px;color:#777">Or open this link: ${esc(opts.link)}</p>` +
+    `<p>Happy to jump on a quick call whenever suits you.</p></div>`;
+  const text =
+    `Hi ${opts.leadName},\n\nWe prepared a proposal for you: ${opts.title}\nTotal: ${opts.currency} ${opts.total.toLocaleString()}\n\nView & accept: ${opts.link}\n`;
+  return { html, text };
 }
 
 export class ProposalsService {
@@ -178,6 +280,112 @@ export class ProposalsService {
   }
 
   /**
+   * Email the proposal (with public client-portal link) to the lead and mark it as sent.
+   */
+  async sendProposalEmail(proposalId: string, userId: string, toOverride?: string) {
+    const proposal = await prisma.proposal.findUnique({ where: { id: proposalId } });
+    if (!proposal) throw new Error('Proposal not found');
+    const lead = await prisma.lead.findUnique({ where: { id: proposal.leadId } });
+    if (!lead) throw new Error('Lead not found');
+
+    const to = (toOverride || (Array.isArray(lead.emails) ? (lead.emails as string[])[0] : '') || '').trim();
+    if (!to) throw new Error(`${lead.name} has no email address`);
+
+    const link = `${env.CLIENT_ORIGIN.replace(/\/$/, '')}/p/${proposal.token}`;
+    const { html, text } = buildProposalEmail({
+      leadName: lead.name,
+      title: proposal.title,
+      currency: proposal.currency,
+      items: (proposal.items as unknown as ProposalItem[]) || [],
+      total: proposal.totalAmount,
+      notes: proposal.notes,
+      link,
+    });
+
+    const result = await emailService.sendEmail({
+      leadId: lead.id,
+      userId,
+      to,
+      subject: `Proposal: ${proposal.title}`,
+      bodyHtml: html,
+      bodyText: text,
+    });
+
+    await prisma.proposal.update({
+      where: { id: proposal.id },
+      data: { status: proposal.status === 'draft' ? 'sent' : proposal.status },
+    });
+
+    return { to, link, delivered: !!(result as any).delivered, notice: (result as any).deliveryNotice };
+  }
+
+  /**
+   * Create proposals automatically for random (or chosen) leads, optionally emailing each one.
+   */
+  async autoGenerateBatch(input: { userId: string; count: number; autoSend: boolean; leadIds?: string[]; useAI?: boolean }) {
+    const count = Math.min(Math.max(Math.floor(input.count) || 1, 1), 20);
+
+    let leads: any[];
+    if (input.leadIds && input.leadIds.length > 0) {
+      leads = await prisma.lead.findMany({ where: { id: { in: input.leadIds } } });
+    } else {
+      const alreadyProposed = await prisma.proposal.findMany({ select: { leadId: true } });
+      const skip = Array.from(new Set(alreadyProposed.map((p) => p.leadId)));
+      const pool = await prisma.lead.findMany({
+        where: {
+          id: { notIn: skip },
+          status: { notIn: ['won', 'lost', 'dead'] },
+        },
+        take: 300,
+        orderBy: { createdAt: 'desc' },
+      });
+      // when emailing, prefer leads that actually have an email
+      const usable = input.autoSend ? pool.filter((l) => Array.isArray(l.emails) && (l.emails as string[]).length > 0) : pool;
+      leads = usable.sort(() => Math.random() - 0.5).slice(0, count);
+    }
+
+    const results: Array<{ leadId: string; leadName: string; proposalId?: string; sent?: boolean; note?: string }> = [];
+    for (const lead of leads) {
+      try {
+        let draft = randomPackage(lead);
+        if (input.useAI) {
+          try {
+            draft = await this.generateAIProposalDraft(lead.id);
+          } catch {}
+        }
+        const proposal = await this.createProposal({
+          leadId: lead.id,
+          userId: input.userId,
+          title: draft.title,
+          items: draft.items,
+          notes: draft.notes,
+          validUntil: new Date(Date.now() + 14 * 86400000),
+        });
+        const row: (typeof results)[number] = { leadId: lead.id, leadName: lead.name, proposalId: proposal.id };
+        if (input.autoSend) {
+          try {
+            const r = await this.sendProposalEmail(proposal.id, input.userId);
+            row.sent = r.delivered;
+            row.note = r.delivered ? `Emailed to ${r.to}` : r.notice || 'Saved (no mail provider configured)';
+          } catch (err: any) {
+            row.sent = false;
+            row.note = err.message;
+          }
+        }
+        results.push(row);
+      } catch (err: any) {
+        results.push({ leadId: lead.id, leadName: lead.name, note: err.message });
+      }
+    }
+    return {
+      requested: count,
+      created: results.filter((r) => r.proposalId).length,
+      emailed: results.filter((r) => r.sent).length,
+      results,
+    };
+  }
+
+  /**
    * Generate Proposal Scope & Items with Gemini AI
    */
   async generateAIProposalDraft(leadId: string): Promise<{
@@ -211,15 +419,7 @@ Return ONLY a valid JSON object in this exact format:
 
     if (!rawKey) {
       // Fallback proposal if no Gemini key available
-      return {
-        title: `Comprehensive Growth Package for ${lead.name}`,
-        notes: `Tailored commercial proposal designed to elevate market position and client acquisition for ${lead.name} in ${lead.city}.`,
-        items: [
-          { item: 'Full Digital Presence & Local SEO Optimization', qty: 1, rate: 450 },
-          { item: 'Customer Acquisition & Funnel Management', qty: 1, rate: 650 },
-          { item: 'Reputation Management & Review Acceleration', qty: 1, rate: 200 },
-        ],
-      };
+      return randomPackage(lead);
     }
 
     try {
@@ -236,14 +436,7 @@ Return ONLY a valid JSON object in this exact format:
       };
     } catch (err: any) {
       logger.warn('proposals', `AI Proposal generation fallback: ${err.message}`);
-      return {
-        title: `Commercial Service Proposal for ${lead.name}`,
-        notes: `Designed specifically for ${lead.name} to accelerate business performance in ${lead.city}.`,
-        items: [
-          { item: 'Core Service Delivery & Strategy', qty: 1, rate: 500 },
-          { item: 'Monthly Growth & Performance Maintenance', qty: 1, rate: 500 },
-        ],
-      };
+      return randomPackage(lead);
     }
   }
 }

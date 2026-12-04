@@ -11,27 +11,25 @@ export interface ScheduleMeetingInput {
   notes?: string;
 }
 
-/**
- * Generates a strictly valid Google Meet format room code: xxx-yyyy-zzz
- * Google Meet requires exactly 10 lowercase letters separated by two hyphens.
- */
-export function generateValidGoogleMeetCode(): string {
-  const letters = 'abcdefghijklmnopqrstuvwxyz';
-  const randStr = (len: number) =>
-    Array.from({ length: len }, () => letters[Math.floor(Math.random() * letters.length)]).join('');
-  return `${randStr(3)}-${randStr(4)}-${randStr(3)}`;
+import { env } from '../../config/bootstrap.js';
+
+/** Random unguessable room code for the CRM's own call rooms (served at /room/<code>). */
+export function generateRoomCode(): string {
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const pick = (len: number) =>
+    Array.from({ length: len }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+  return `${pick(4)}-${pick(4)}-${pick(4)}`;
 }
 
 export class MeetingsService {
   /**
-   * Schedule a meeting with a lead with guaranteed valid Google Meet or Video Room URL
+   * Schedule a meeting with a lead with a CRM-hosted video room link
    */
   async scheduleMeeting(input: ScheduleMeetingInput) {
     let meetLink = input.meetLink?.trim();
     if (!meetLink) {
-      // Auto-generate strictly valid Google Meet URL format (e.g. https://meet.google.com/abc-defg-hij)
-      const code = generateValidGoogleMeetCode();
-      meetLink = `https://meet.google.com/${code}`;
+      // Own-server room (WebRTC via this CRM), no third-party meeting service
+      meetLink = `${env.CLIENT_ORIGIN.replace(/\/$/, '')}/room/${generateRoomCode()}`;
     }
 
     const targetLeadId = input.leadId?.trim() || 'team';

@@ -13,3 +13,5 @@ proposalRoutes.post('/', authenticateToken, (req, res) => proposalsController.cr
 proposalRoutes.get('/', authenticateToken, (req, res) => proposalsController.list(req, res));
 proposalRoutes.post('/ai-generate', authenticateToken, (req, res) => proposalsController.generateDraft(req, res));
 proposalRoutes.post('/generate-ai', authenticateToken, (req, res) => proposalsController.generateDraft(req, res));
+proposalRoutes.post('/auto-generate-batch', authenticateToken, (req, res) => proposalsController.autoGenerate(req, res));
+proposalRoutes.post('/:id/send-email', authenticateToken, (req, res) => proposalsController.sendEmail(req, res));

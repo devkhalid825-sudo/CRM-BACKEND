@@ -4,7 +4,7 @@ import { proposalsService } from './service.js';
 export class ProposalsController {
   async create(req: Request, res: Response): Promise<void> {
     try {
-      const { leadId, title, currency, items, notes, validUntil } = req.body;
+      const { leadId, title, currency, items, notes, validUntil, autoSend, to } = req.body;
       if (!leadId || !title || !items || !Array.isArray(items)) {
         res.status(400).json({ success: false, error: 'leadId, title, and valid items array are required' });
         return;
@@ -20,7 +20,39 @@ export class ProposalsController {
         validUntil: validUntil ? new Date(validUntil) : undefined,
       });
 
-      res.json({ success: true, data: proposal });
+      let email: any = null;
+      if (autoSend) {
+        email = await proposalsService
+          .sendProposalEmail(proposal.id, req.user?.id || 'system', to)
+          .catch((e: any) => ({ error: e.message }));
+      }
+
+      res.json({ success: true, data: proposal, email });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  }
+
+  async sendEmail(req: Request, res: Response): Promise<void> {
+    try {
+      const result = await proposalsService.sendProposalEmail(String(req.params.id), req.user?.id || 'system', req.body?.to);
+      res.json({ success: true, data: result });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  }
+
+  async autoGenerate(req: Request, res: Response): Promise<void> {
+    try {
+      const { count, autoSend, leadIds, useAI } = req.body || {};
+      const result = await proposalsService.autoGenerateBatch({
+        userId: req.user?.id || 'system',
+        count: Number(count) || 5,
+        autoSend: !!autoSend,
+        leadIds: Array.isArray(leadIds) ? leadIds : undefined,
+        useAI: !!useAI,
+      });
+      res.json({ success: true, data: result });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
