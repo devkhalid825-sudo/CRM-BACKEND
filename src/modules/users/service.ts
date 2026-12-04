@@ -154,42 +154,105 @@ export class UsersService {
   }
 
   // ---------------------------------------------------------------------------
-  // Real-time Screen Time & Activity Tracking
+  // Online / offline presence tracking (persisted, survives server restarts)
   // ---------------------------------------------------------------------------
-  private static presenceMap = new Map<
-    string,
-    {
-      lastSeen: number;
-      activeSecondsToday: number;
-      currentPath: string;
-      dayKey: string;
-      userAgent?: string;
-    }
-  >();
+  /** A user counts as online if we heard a heartbeat within this window (heartbeat is every ~30s). */
+  static readonly ONLINE_WINDOW_MS = 100_000;
+  /** A gap longer than this between heartbeats closes the session and starts a new one. */
+  static readonly SESSION_GAP_MS = 150_000;
 
   /**
-   * Record periodic user screen time heartbeat
+   * Record periodic heartbeat: extends the open session or starts a new one after a gap.
    */
-  recordHeartbeat(userId: string, seconds: number, path?: string, userAgent?: string) {
-    const todayKey = new Date().toISOString().slice(0, 10);
-    const existing = UsersService.presenceMap.get(userId);
-
+  async recordHeartbeat(userId: string, seconds: number, path?: string, userAgent?: string) {
+    const now = new Date();
     const safeSeconds = Math.min(Math.max(seconds || 30, 1), 60);
 
-    if (!existing || existing.dayKey !== todayKey) {
-      UsersService.presenceMap.set(userId, {
-        lastSeen: Date.now(),
-        activeSecondsToday: safeSeconds,
-        currentPath: path || '/dashboard',
-        dayKey: todayKey,
-        userAgent,
+    const open = await prisma.presenceSession.findFirst({
+      where: { userId, endedAt: null },
+      orderBy: { lastSeenAt: 'desc' },
+    });
+
+    if (open && now.getTime() - open.lastSeenAt.getTime() <= UsersService.SESSION_GAP_MS) {
+      await prisma.presenceSession.update({
+        where: { id: open.id },
+        data: {
+          lastSeenAt: now,
+          activeSeconds: { increment: safeSeconds },
+          ...(path ? { path } : {}),
+        },
       });
-    } else {
-      existing.lastSeen = Date.now();
-      existing.activeSecondsToday += safeSeconds;
-      if (path) existing.currentPath = path;
-      if (userAgent) existing.userAgent = userAgent;
+      return;
     }
+
+    if (open) {
+      // previous session went quiet: it ended when we last heard from it
+      await prisma.presenceSession.update({ where: { id: open.id }, data: { endedAt: open.lastSeenAt } });
+    }
+    await prisma.presenceSession.create({
+      data: { userId, startedAt: now, lastSeenAt: now, activeSeconds: safeSeconds, path: path || '/dashboard', userAgent },
+    });
+  }
+
+  /** Seconds of [start,end] that fall inside [from,to). */
+  private static overlap(start: number, end: number, from: number, to: number): number {
+    const s = Math.max(start, from);
+    const e = Math.min(end, to);
+    return e > s ? Math.round((e - s) / 1000) : 0;
+  }
+
+  /**
+   * Per-day online time for the last N days plus the most recent sessions of one user.
+   */
+  async getPresenceHistory(userId: string, days = 7) {
+    const span = Math.min(Math.max(days, 1), 60);
+    const dayStart = new Date();
+    dayStart.setHours(0, 0, 0, 0);
+    const from = new Date(dayStart.getTime() - (span - 1) * 86400000);
+
+    const sessions = await prisma.presenceSession.findMany({
+      where: { userId, lastSeenAt: { gte: from } },
+      orderBy: { startedAt: 'desc' },
+      take: 500,
+    });
+
+    const daily = [];
+    for (let i = 0; i < span; i++) {
+      const d0 = from.getTime() + i * 86400000;
+      const d1 = d0 + 86400000;
+      let seconds = 0;
+      let count = 0;
+      let first: number | null = null;
+      let last: number | null = null;
+      for (const s of sessions) {
+        const o = UsersService.overlap(s.startedAt.getTime(), s.lastSeenAt.getTime(), d0, d1);
+        if (o > 0 || (s.startedAt.getTime() >= d0 && s.startedAt.getTime() < d1)) {
+          seconds += o;
+          count += 1;
+          first = first === null ? Math.max(s.startedAt.getTime(), d0) : Math.min(first, Math.max(s.startedAt.getTime(), d0));
+          last = last === null ? Math.min(s.lastSeenAt.getTime(), d1) : Math.max(last, Math.min(s.lastSeenAt.getTime(), d1));
+        }
+      }
+      daily.push({
+        date: new Date(d0).toISOString(),
+        seconds,
+        sessions: count,
+        firstSeen: first ? new Date(first).toISOString() : null,
+        lastSeen: last ? new Date(last).toISOString() : null,
+      });
+    }
+
+    return {
+      daily,
+      sessions: sessions.slice(0, 30).map((s) => ({
+        id: s.id,
+        startedAt: s.startedAt,
+        endedAt: s.endedAt || s.lastSeenAt,
+        live: !s.endedAt && Date.now() - s.lastSeenAt.getTime() <= UsersService.ONLINE_WINDOW_MS,
+        seconds: Math.max(0, Math.round((s.lastSeenAt.getTime() - s.startedAt.getTime()) / 1000)),
+        path: s.path,
+      })),
+    };
   }
 
   /**
@@ -216,7 +279,6 @@ export class UsersService {
    * Get team performance, screen times, and live activity metrics
    */
   async getTeamPerformance() {
-    const todayKey = new Date().toISOString().slice(0, 10);
     const users = await prisma.user.findMany({
       where: { archivedAt: null },
       select: {
@@ -296,15 +358,53 @@ export class UsersService {
     let activeNowCount = 0;
     let totalActiveSeconds = 0;
 
+    // Presence sessions for the last 7 days (one query for the whole team)
+    const dayStartMs = todayStart.getTime();
+    const weekStartMs = dayStartMs - 6 * 86400000;
+    const presenceRows = await prisma.presenceSession.findMany({
+      where: { lastSeenAt: { gte: new Date(weekStartMs) } },
+      orderBy: { startedAt: 'asc' },
+    });
+    const presenceByUser = new Map<string, typeof presenceRows>();
+    for (const r of presenceRows) {
+      const arr = presenceByUser.get(r.userId) || [];
+      arr.push(r);
+      presenceByUser.set(r.userId, arr);
+    }
+    // latest heartbeat ever (for users with no session this week)
+    const latestSeen = await prisma.presenceSession.groupBy({ by: ['userId'], _max: { lastSeenAt: true } });
+    const latestSeenMap = new Map(latestSeen.map((g) => [g.userId, g._max.lastSeenAt]));
+
     const members = await Promise.all(
       users.map(async (u) => {
-        const presence = UsersService.presenceMap.get(u.id);
-        const isOnline = presence ? now - presence.lastSeen < 120000 : false;
+        const rows = presenceByUser.get(u.id) || [];
+        const lastRow = rows.length ? rows[rows.length - 1] : null;
+        const lastSeenDate = lastRow?.lastSeenAt || latestSeenMap.get(u.id) || null;
+        const isOnline = lastSeenDate ? now - lastSeenDate.getTime() < UsersService.ONLINE_WINDOW_MS : false;
         if (isOnline) activeNowCount++;
 
-        const secondsToday =
-          presence && presence.dayKey === todayKey ? presence.activeSecondsToday : 0;
+        let secondsToday = 0;
+        let secondsWeek = 0;
+        let sessionsToday = 0;
+        let firstSeenToday: Date | null = null;
+        for (const r of rows) {
+          const st = r.startedAt.getTime();
+          const en = r.lastSeenAt.getTime();
+          secondsWeek += UsersService.overlap(st, en, weekStartMs, now + 1);
+          const t = UsersService.overlap(st, en, dayStartMs, now + 1);
+          secondsToday += t;
+          if (en >= dayStartMs) {
+            sessionsToday += 1;
+            const f = new Date(Math.max(st, dayStartMs));
+            if (!firstSeenToday || f < firstSeenToday) firstSeenToday = f;
+          }
+        }
         totalActiveSeconds += secondsToday;
+
+        // current streak: online since / offline since
+        const onlineSince = isOnline && lastRow ? lastRow.startedAt : null;
+        const onlineForSeconds = onlineSince ? Math.round((now - onlineSince.getTime()) / 1000) : 0;
+        const offlineForSeconds = !isOnline && lastSeenDate ? Math.round((now - lastSeenDate.getTime()) / 1000) : null;
 
         const hours = Math.floor(secondsToday / 3600);
         const mins = Math.floor((secondsToday % 3600) / 60);
@@ -338,8 +438,17 @@ export class UsersService {
           role: u.role,
           active: u.active,
           isOnline,
-          lastActive: presence ? new Date(presence.lastSeen).toISOString() : u.lastLoginAt,
-          currentPath: presence?.currentPath || null,
+          lastActive: lastSeenDate ? lastSeenDate.toISOString() : u.lastLoginAt,
+          lastSeenAt: lastSeenDate ? lastSeenDate.toISOString() : null,
+          lastLoginAt: u.lastLoginAt,
+          onlineSince: onlineSince ? onlineSince.toISOString() : null,
+          onlineForSeconds,
+          offlineForSeconds,
+          todaySeconds: secondsToday,
+          weekSeconds: secondsWeek,
+          sessionsToday,
+          firstSeenToday: firstSeenToday ? (firstSeenToday as Date).toISOString() : null,
+          currentPath: isOnline ? lastRow?.path || null : null,
           screenTimeSeconds: secondsToday,
           screenTimeFormatted,
           leadsClicked: leadViewsCountMap.get(u.id) || 0,
@@ -359,6 +468,7 @@ export class UsersService {
         managers: users.filter((u) => u.role === 'manager').length,
         admins: users.filter((u) => u.role === 'admin').length,
         activeNow: activeNowCount,
+        offlineNow: users.length - activeNowCount,
         totalScreenTimeHours: Math.round((totalActiveSeconds / 3600) * 10) / 10,
       },
       members,

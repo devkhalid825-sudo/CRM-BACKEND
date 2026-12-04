@@ -3,6 +3,8 @@ import jwt from 'jsonwebtoken';
 import { env } from '../config/bootstrap.js';
 
 let chatNs: Namespace | null = null;
+// userId -> { name, connections }
+const online = new Map<string, { name: string; count: number }>();
 
 export function setupChatSocket(ns: Namespace) {
   chatNs = ns;
@@ -25,7 +27,14 @@ export function setupChatSocket(ns: Namespace) {
 
     // Join personal user room and broadcast presence
     socket.join(`user:${user.id}`);
-    ns.emit('presence', { userId: user.id, status: 'online' });
+    const entry = online.get(user.id) || { name: user.name, count: 0 };
+    entry.count += 1;
+    online.set(user.id, entry);
+    socket.emit(
+      'presence_list',
+      Array.from(online.entries()).map(([userId, v]) => ({ userId, name: v.name }))
+    );
+    ns.emit('presence', { userId: user.id, name: user.name, status: 'online' });
 
     // Join conversation room
     socket.on('join_conversation', (conversationId: string) => {
@@ -41,7 +50,14 @@ export function setupChatSocket(ns: Namespace) {
     });
 
     socket.on('disconnect', () => {
-      ns.emit('presence', { userId: user.id, status: 'offline' });
+      const e = online.get(user.id);
+      if (e) {
+        e.count -= 1;
+        if (e.count <= 0) {
+          online.delete(user.id);
+          ns.emit('presence', { userId: user.id, name: user.name, status: 'offline' });
+        }
+      }
     });
   });
 }

@@ -386,8 +386,8 @@ export class FinderService {
 
           if (metaInfo?.isMetaIntegrated) tags.push('Meta Integrated');
           if (metaInfo?.hasMetaPixel) tags.push('Meta Pixel Active');
-          else if (item.website) tags.push('Missing Meta Pixel');
-          if (metaInfo?.runningAds) tags.push('Meta Ads Active');
+          else if (item.website && metaInfo && !metaInfo.scanFailed) tags.push('Missing Meta Pixel');
+          else if (item.website) tags.push('Pixel Unchecked');
 
           await prisma.lead.create({
             data: {

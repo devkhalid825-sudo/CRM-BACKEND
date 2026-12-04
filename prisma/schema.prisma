@@ -323,6 +323,10 @@ model Message {
   fileIds        Json?    @default("[]")
   mentions       Json?    @default("[]")
   readBy         Json?    @default("[]")
+  replyToId      String?
+  reactions      Json?    @default("{}") // { "👍": ["userId", ...] }
+  pinned         Boolean  @default(false)
+  editedAt       DateTime?
   createdAt      DateTime @default(now())
 
   @@index([conversationId, createdAt])
@@ -457,4 +461,19 @@ model Proposal {
 
   @@index([leadId])
   @@index([token])
+}
+
+// Online/offline tracking: one row per continuous period a user kept the CRM open (heartbeat every ~30s)
+model PresenceSession {
+  id            String    @id @default(uuid())
+  userId        String
+  startedAt     DateTime  @default(now())
+  lastSeenAt    DateTime  @default(now())
+  endedAt       DateTime?
+  activeSeconds Int       @default(0)
+  path          String?
+  userAgent     String?
+
+  @@index([userId, startedAt])
+  @@index([lastSeenAt])
 }

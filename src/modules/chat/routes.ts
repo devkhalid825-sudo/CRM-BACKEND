@@ -84,7 +84,8 @@ router.get('/conversations/:id/messages', async (req, res, next) => {
 router.post('/conversations/:id/messages', async (req, res, next) => {
   try {
     const conversationId = String(req.params.id);
-    const { body, fileIds, mentions } = req.body;
+    const { body, fileIds, mentions, replyToId } = req.body;
+    if (!body || !String(body).trim()) return res.status(400).json({ error: 'Message body cannot be empty' });
 
     const message = await prisma.message.create({
       data: {
@@ -94,6 +95,7 @@ router.post('/conversations/:id/messages', async (req, res, next) => {
         body,
         fileIds: fileIds || [],
         mentions: mentions || [],
+        replyToId: replyToId || null,
       },
     });
 
@@ -128,9 +130,48 @@ router.patch('/conversations/:convId/messages/:msgId', async (req, res, next) =>
 
     const updated = await prisma.message.update({
       where: { id: msgId },
-      data: { body: body.trim() },
+      data: { body: body.trim(), editedAt: new Date() },
     });
 
+    broadcastMessageUpdated(convId, updated);
+    res.json({ success: true, data: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Toggle an emoji reaction (stored per user so it survives refresh and is shared live)
+router.post('/conversations/:convId/messages/:msgId/reactions', async (req, res, next) => {
+  try {
+    const { convId, msgId } = req.params;
+    const emoji = String(req.body?.emoji || '').trim();
+    if (!emoji || emoji.length > 16) return res.status(400).json({ error: 'Valid emoji required' });
+
+    const existing = await prisma.message.findUnique({ where: { id: msgId } });
+    if (!existing) return res.status(404).json({ error: 'Message not found' });
+
+    const reactions: Record<string, string[]> = { ...((existing.reactions as any) || {}) };
+    const users = new Set(reactions[emoji] || []);
+    if (users.has(req.user!.id)) users.delete(req.user!.id);
+    else users.add(req.user!.id);
+    if (users.size === 0) delete reactions[emoji];
+    else reactions[emoji] = Array.from(users);
+
+    const updated = await prisma.message.update({ where: { id: msgId }, data: { reactions } });
+    broadcastMessageUpdated(convId, updated);
+    res.json({ success: true, data: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Pin / unpin a message
+router.post('/conversations/:convId/messages/:msgId/pin', async (req, res, next) => {
+  try {
+    const { convId, msgId } = req.params;
+    const existing = await prisma.message.findUnique({ where: { id: msgId } });
+    if (!existing) return res.status(404).json({ error: 'Message not found' });
+    const updated = await prisma.message.update({ where: { id: msgId }, data: { pinned: !existing.pinned } });
     broadcastMessageUpdated(convId, updated);
     res.json({ success: true, data: updated });
   } catch (err) {

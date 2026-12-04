@@ -309,12 +309,10 @@ export class LeadsService {
     if (metaResult.hasMetaPixel) {
       newTags.add('Meta Pixel Active');
       newTags.delete('Missing Meta Pixel');
-    } else if (lead.website) {
+    } else if (lead.website && !metaResult.scanFailed) {
       newTags.add('Missing Meta Pixel');
-    }
-
-    if (metaResult.runningAds) {
-      newTags.add('Meta Ads Active');
+    } else if (lead.website) {
+      newTags.add('Pixel Unchecked'); // site unreachable / blocked: result unknown, don't claim "missing"
     }
 
     const updated = await prisma.lead.update({
@@ -322,8 +320,10 @@ export class LeadsService {
       data: {
         tags: Array.from(newTags),
         adsInfo: {
-          running: metaResult.runningAds,
-          platforms: metaResult.runningAds ? ['Facebook', 'Instagram', 'Meta'] : [],
+          running: metaResult.runningGoogleAds, // Meta ads status needs Ad Library API; pixel != ads
+          platforms: metaResult.runningGoogleAds ? ['Google'] : [],
+          scanFailed: !!metaResult.scanFailed,
+          pixelMaybeViaGtm: !!metaResult.pixelMaybeViaGtm,
           pixelDetected: metaResult.hasMetaPixel,
           pixelIds: metaResult.pixelIds,
           facebookUrl: metaResult.facebookUrl,
@@ -497,7 +497,7 @@ Return ONLY a valid JSON object:
         ? 'No Website (High-Priority Website/Funnel Pitch)'
         : !hasMetaPixel
         ? 'Website Found, Missing Meta Pixel (Wasted Ad Spend)'
-        : 'Active Meta Funnel (UGC Video Creatives & ROAS Scaling)',
+        : 'Meta Pixel Installed (Retargeting-ready, UGC Creatives & ROAS Scaling pitch)',
       metaPitchScript: !lead.website
         ? `Hi ${lead.name}, noticed your brand advertising on Meta/Instagram! Since you don't have a dedicated landing page or store, you're losing over 50% of interested buyers. We can build a fast, high-converting mobile store with Meta Pixel in 48 hours to double your sales!`
         : !hasMetaPixel
