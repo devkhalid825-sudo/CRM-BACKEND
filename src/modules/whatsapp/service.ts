@@ -233,7 +233,11 @@ export class WhatsAppService {
             } else {
               // Reconnect after brief pause (1.2s) to allow handshake and creds to settle
               setTimeout(() => {
-                if (!sessions.has(userId)) return; // user disconnected/reset meanwhile
+                if (!sessions.has(userId)) {
+                  logger.warn('whatsapp', `Reconnect skipped for ${userId}: session was removed`);
+                  return; // user disconnected/reset meanwhile
+                }
+                logger.info('whatsapp', `Reconnecting user ${userId} (attempt ${reconnectAttempts.get(userId)})`);
                 this.startSession(userId, false, true).catch((e: any) =>
                   logger.warn('whatsapp', `Reconnect failed for ${userId}: ${e?.message}`)
                 );
