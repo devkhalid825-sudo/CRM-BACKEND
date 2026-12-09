@@ -21,11 +21,75 @@ export function generateRoomCode(): string {
   return `${pick(4)}-${pick(4)}-${pick(4)}`;
 }
 
+const esc = (s: string) =>
+  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+export interface InviteResult {
+  to: string;
+  delivered: boolean;
+  notice?: string;
+}
+
 export class MeetingsService {
+  /**
+   * Email the room link + time to the participant (the receiver).
+   * Never throws: scheduling must succeed even if mail is not configured.
+   */
+  async sendInvite(
+    meeting: { id: string; title: string; startTime: Date; meetLink: string | null; leadId: string },
+    to: string,
+    userId: string,
+    recipientName?: string
+  ): Promise<InviteResult> {
+    const when = meeting.startTime.toUTCString().replace('GMT', 'UTC');
+    const link = meeting.meetLink || '';
+    const subject = `Meeting invite: ${meeting.title}`;
+    const hello = recipientName ? `Hi ${esc(recipientName)},` : 'Hello,';
+    const html =
+      `<p>${hello}</p>` +
+      `<p>You are invited to <b>${esc(meeting.title)}</b>.</p>` +
+      `<p><b>When:</b> ${esc(when)}</p>` +
+      `<p><a href="${esc(link)}" style="display:inline-block;padding:10px 18px;background:#059669;color:#fff;border-radius:8px;text-decoration:none">Join the video meeting</a></p>` +
+      `<p>Or open this link: <a href="${esc(link)}">${esc(link)}</a></p>` +
+      `<p style="color:#666;font-size:12px">No account or app needed. Just open the link in your browser and allow camera/microphone.</p>`;
+    const text = `${recipientName ? `Hi ${recipientName},` : 'Hello,'}\n\nYou are invited to ${meeting.title}.\nWhen: ${when}\nJoin: ${link}\n`;
+    try {
+      const { emailService } = await import('../email/service.js');
+      const sent: any = await emailService.sendEmail({
+        userId,
+        to,
+        subject,
+        bodyHtml: html,
+        bodyText: text,
+        // attach to the lead timeline only for real leads
+        leadId: meeting.leadId !== 'team' && meeting.leadId !== 'general' ? meeting.leadId : undefined,
+      });
+      return { to, delivered: !!sent.delivered, notice: sent.deliveryNotice };
+    } catch (err: any) {
+      return { to, delivered: false, notice: err?.message || 'Email failed' };
+    }
+  }
+
+  /** Resend the invite for an existing meeting (to a given address, or the lead's first email). */
+  async resendInvite(id: string, userId: string, email?: string): Promise<InviteResult> {
+    const meeting = await prisma.meeting.findUnique({ where: { id } });
+    if (!meeting) throw new AppError('Meeting not found', 404);
+    let to = email?.trim();
+    let name: string | undefined;
+    if (!to && meeting.leadId !== 'team' && meeting.leadId !== 'general') {
+      const lead = await prisma.lead.findUnique({ where: { id: meeting.leadId } }).catch(() => null);
+      const emails = Array.isArray(lead?.emails) ? (lead!.emails as string[]) : [];
+      to = emails[0];
+      name = lead?.name;
+    }
+    if (!to) throw new AppError('No email address available for this meeting', 400);
+    return this.sendInvite(meeting, to, userId, name);
+  }
+
   /**
    * Schedule a meeting with a lead with a CRM-hosted video room link
    */
-  async scheduleMeeting(input: ScheduleMeetingInput) {
+  async scheduleMeeting(input: ScheduleMeetingInput & { inviteEmail?: string; guestName?: string }) {
     let meetLink = input.meetLink?.trim();
     if (!meetLink) {
       // Own-server room (WebRTC via this CRM), no third-party meeting service
@@ -52,6 +116,14 @@ export class MeetingsService {
       },
     });
 
+    // Email the receiver BEFORE advancing the lead status (sendEmail touches lead status).
+    const leadEmails: string[] = Array.isArray(lead?.emails) ? (lead.emails as string[]) : [];
+    const inviteTo = input.inviteEmail?.trim() || leadEmails[0];
+    let invite: InviteResult | null = null;
+    if (inviteTo) {
+      invite = await this.sendInvite(meeting, inviteTo, input.userId, input.guestName || lead?.name);
+    }
+
     if (lead) {
       // Advance lead status to 'meeting'
       await prisma.lead.update({
@@ -76,7 +148,7 @@ export class MeetingsService {
       }).catch(() => {});
     }
 
-    return meeting;
+    return { ...meeting, invite };
   }
 
   /**

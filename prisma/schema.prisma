@@ -477,3 +477,41 @@ model PresenceSession {
   @@index([userId, startedAt])
   @@index([lastSeenAt])
 }
+
+// -----------------------------------------------------------------------------
+// Social Leads: people posting that they need a service (Reddit / Twitter-X)
+// -----------------------------------------------------------------------------
+model SocialWatch {
+  id         String    @id @default(uuid())
+  platform   String    // reddit, twitter
+  query      String    // keyword phrase, e.g. "need a web developer"
+  community  String?   // subreddit name (reddit only), empty = all of reddit
+  active     Boolean   @default(true)
+  lastRunAt  DateTime?
+  lastError  String?
+  createdAt  DateTime  @default(now())
+
+  @@index([platform, active])
+}
+
+model SocialLead {
+  id          String   @id @default(uuid())
+  platform    String   // reddit, twitter
+  externalId  String
+  author      String
+  title       String?
+  body        String
+  url         String
+  community   String?
+  postedAt    DateTime
+  query       String?
+  score       Int?
+  scoreReason String?
+  status      String   @default("new") // new, saved, contacted, dismissed
+  leadId      String?
+  createdAt   DateTime @default(now())
+
+  @@unique([platform, externalId])
+  @@index([platform, status])
+  @@index([postedAt])
+}
