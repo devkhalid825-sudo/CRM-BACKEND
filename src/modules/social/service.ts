@@ -136,7 +136,7 @@ async function scorePosts(posts: Array<{ id: string; text: string }>): Promise<M
         {
           role: 'system',
           content:
-            'You qualify sales leads. For each numbered social post decide if the author is actively looking to PAY for a service/product (not just chatting, not selling something themselves). Reply with ONLY a JSON array like [{"n":1,"score":0-100,"reason":"max 12 words"}].',
+            'You qualify sales leads for a freelancer/agency selling web, app, CRM and marketing services. For each numbered social post decide if the author is a CLIENT who wants to PAY someone to do a project or service. Score LOW (0-15) for: companies hiring full-time employees or staff jobs, recruiters, people advertising or offering their own services/portfolio, tutorials, news, memes, and general chatting. Score HIGH (70-100) only for a clear request like "need/looking for a developer/designer/agency/freelancer for X" with a concrete project or budget. Reply with ONLY a JSON array like [{"n":1,"score":0-100,"reason":"max 12 words"}].',
         },
         { role: 'user', content: list },
       ],
