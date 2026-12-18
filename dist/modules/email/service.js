@@ -245,7 +245,10 @@ export class EmailService {
      * Send an email and attach it to the Lead timeline
      */
     async sendEmail(input) {
-        let fromEmail = 'crm@crm.local';
+        // Shown as "From" in the CRM. Own mailbox wins; otherwise the sender configured on the server (MAIL_FROM).
+        const envFrom = process.env.MAIL_FROM || '';
+        const envAddress = envFrom.match(/<([^>]+)>/)?.[1] || (envFrom.includes('@') ? envFrom.trim() : '');
+        let fromEmail = envAddress || 'crm@crm.local';
         const account = await prisma.emailAccount.findFirst({
             where: { userId: input.userId, isDefault: true },
         });
