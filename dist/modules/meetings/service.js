@@ -1,6 +1,7 @@
 import { prisma } from '../../db/prisma.js';
 import { AppError } from '../../services/errors.js';
 import { env } from '../../config/bootstrap.js';
+import { notifyDiscord } from '../../services/discord.js';
 /** Random unguessable room code for the CRM's own call rooms (served at /room/<code>). */
 export function generateRoomCode() {
     const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -114,6 +115,15 @@ export class MeetingsService {
                 },
             }).catch(() => { });
         }
+        notifyDiscord({
+            title: '📅 Meeting scheduled',
+            description: meeting.title,
+            fields: [
+                { name: 'With', value: lead?.name || input.guestName || 'Team', inline: true },
+                { name: 'When (UTC)', value: meeting.startTime.toUTCString(), inline: true },
+                { name: 'Join link', value: meeting.meetLink || '-' },
+            ],
+        });
         return { ...meeting, invite };
     }
     /**

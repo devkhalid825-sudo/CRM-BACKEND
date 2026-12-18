@@ -73,6 +73,15 @@ export class EmailController {
             res.status(500).json({ success: false, error: err.message });
         }
     }
+    async refreshStatus(req, res) {
+        try {
+            const data = await emailService.refreshStatus(String(req.params.id));
+            res.json({ success: true, data });
+        }
+        catch (err) {
+            res.status(500).json({ success: false, error: err.message });
+        }
+    }
     async getTemplates(_req, res) {
         try {
             const data = await emailService.getTemplates();

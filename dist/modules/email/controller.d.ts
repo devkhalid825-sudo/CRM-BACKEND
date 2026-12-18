@@ -4,6 +4,7 @@ export declare class EmailController {
     bulkPreview(req: Request, res: Response): Promise<void>;
     bulkSend(req: Request, res: Response): Promise<void>;
     list(req: Request, res: Response): Promise<void>;
+    refreshStatus(req: Request, res: Response): Promise<void>;
     getTemplates(_req: Request, res: Response): Promise<void>;
     createTemplate(req: Request, res: Response): Promise<void>;
     getAccounts(req: Request, res: Response): Promise<void>;

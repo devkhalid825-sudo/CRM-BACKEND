@@ -67,6 +67,25 @@ export declare class EmailService {
         messageId: string | null;
     }>;
     /**
+     * Ask the mail provider what really happened to a message (delivered / bounced / spam ...)
+     * and store it on the message.
+     */
+    refreshStatus(id: string): Promise<{
+        status: string;
+        createdAt: Date;
+        id: string;
+        error: string | null;
+        userId: string;
+        leadId: string | null;
+        direction: string;
+        subject: string;
+        bodyHtml: string | null;
+        bodyText: string | null;
+        from: string;
+        to: string;
+        messageId: string | null;
+    }>;
+    /**
      * List email messages
      */
     listEmails(query: {
@@ -127,8 +146,10 @@ export declare class EmailService {
         userId: string;
         provider: string;
         senderName: string;
-        credentialsEnc: string;
         isDefault: boolean;
+    }>;
+    removeEmailAccount(userId: string, id: string): Promise<{
+        success: boolean;
     }>;
     /**
      * List accounts configured for user

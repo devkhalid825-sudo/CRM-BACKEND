@@ -1,8 +1,8 @@
 import { prisma } from '../../db/prisma.js';
 import { logger } from '../../services/logger.js';
-import { keyPool } from '../../services/keyPool.js';
 import { unifiedAiService } from '../ai/service.js';
 import { AppError } from '../../services/errors.js';
+import { fetchViaFallbacks } from './sources.js';
 const UA = 'GlobalLeadCRM/1.0 (social lead monitor)';
 // ---------------------------------------------------------------- Reddit
 let redditToken = null;
@@ -31,20 +31,19 @@ async function redditAuthHeader() {
 }
 async function fetchReddit(query, community) {
     const auth = await redditAuthHeader();
-    const base = auth ? 'https://oauth.reddit.com' : 'https://www.reddit.com';
+    if (!auth)
+        return null; // no official credentials -> use search-API / Apify fallbacks
+    const base = 'https://oauth.reddit.com';
     const sub = community?.trim().replace(/^r\//i, '');
     const path = sub ? `/r/${encodeURIComponent(sub)}/search` : '/search';
     const qs = new URLSearchParams({ q: query, sort: 'new', t: 'week', limit: '25', raw_json: '1' });
     if (sub)
         qs.set('restrict_sr', '1');
-    const url = `${base}${path}${auth ? '' : '.json'}?${qs}`;
+    const url = `${base}${path}?${qs}`;
     const res = await fetch(url, {
-        headers: { 'User-Agent': UA, ...(auth ? { Authorization: auth } : {}) },
+        headers: { 'User-Agent': UA, Authorization: auth },
         signal: AbortSignal.timeout(20000),
     });
-    if (res.status === 403 || res.status === 429) {
-        throw new Error(`Reddit blocked the request (HTTP ${res.status}). Set REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET (free "script" app at reddit.com/prefs/apps) in the server .env.`);
-    }
     if (!res.ok)
         throw new Error(`Reddit error HTTP ${res.status}`);
     const data = await res.json();
@@ -66,7 +65,9 @@ async function fetchReddit(query, community) {
 // ---------------------------------------------------------------- Twitter / X
 async function fetchTwitter(query) {
     const bearer = process.env.TWITTER_BEARER_TOKEN;
-    if (bearer) {
+    if (!bearer)
+        return null; // use search-API / Apify fallbacks
+    {
         const qs = new URLSearchParams({
             query: `${query} -is:retweet -is:reply`,
             max_results: '25',
@@ -97,37 +98,6 @@ async function fetchTwitter(query) {
             };
         });
     }
-    // Fallback: Apify tweet scraper using the Apify key already stored in the CRM
-    const keys = await keyPool.getAvailableKeys('apify').catch(() => []);
-    const apifyKey = keys[0]?.rawKey || process.env.APIFY_API_KEY || process.env.APIFY_TOKEN;
-    if (!apifyKey) {
-        throw new Error('Twitter/X needs either TWITTER_BEARER_TOKEN or an Apify key (Integrations & keys → apify).');
-    }
-    const res = await fetch(`https://api.apify.com/v2/acts/apidojo~tweet-scraper/run-sync-get-dataset-items?token=${encodeURIComponent(apifyKey)}&timeout=60`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ searchTerms: [query], maxItems: 25, sort: 'Latest' }),
-        signal: AbortSignal.timeout(70000),
-    });
-    if (!res.ok)
-        throw new Error(`Apify Twitter scraper error HTTP ${res.status}`);
-    const items = await res.json();
-    if (!Array.isArray(items))
-        return [];
-    return items
-        .filter((t) => t && (t.id || t.id_str) && (t.text || t.fullText))
-        .map((t) => {
-        const handle = t.author?.userName || t.user?.screen_name || 'unknown';
-        const id = String(t.id || t.id_str);
-        return {
-            platform: 'twitter',
-            externalId: id,
-            author: String(handle),
-            body: String(t.text || t.fullText),
-            url: t.url || t.twitterUrl || `https://x.com/${handle}/status/${id}`,
-            postedAt: new Date(t.createdAt || Date.now()),
-        };
-    });
 }
 // ---------------------------------------------------------------- AI scoring
 const INTENT_RE = /\b(need|looking for|want|hire|hiring|recommend|anyone know|who can|help me|quote|budget|freelancer|agency|developer|designer|chahiye|zarurat)\b/i;
@@ -141,7 +111,7 @@ async function scorePosts(posts) {
         const reply = await unifiedAiService.generateCompletion([
             {
                 role: 'system',
-                content: 'You qualify sales leads. For each numbered social post decide if the author is actively looking to PAY for a service/product (not just chatting, not selling something themselves). Reply with ONLY a JSON array like [{"n":1,"score":0-100,"reason":"max 12 words"}].',
+                content: 'You qualify sales leads for a freelancer/agency selling web, app, CRM and marketing services. For each numbered social post decide if the author is a CLIENT who wants to PAY someone to do a project or service. Score LOW (0-15) for: companies hiring full-time employees or staff jobs, recruiters, people advertising or offering their own services/portfolio, tutorials, news, memes, and general chatting. Score HIGH (70-100) only for a clear request like "need/looking for a developer/designer/agency/freelancer for X" with a concrete project or budget. Reply with ONLY a JSON array like [{"n":1,"score":0-100,"reason":"max 12 words"}].',
             },
             { role: 'user', content: list },
         ], 900);
@@ -197,7 +167,15 @@ export class SocialService {
             const errors = [];
             for (const w of watches) {
                 try {
-                    const posts = w.platform === 'reddit' ? await fetchReddit(w.query, w.community || undefined) : await fetchTwitter(w.query);
+                    let posts = null;
+                    try {
+                        posts = w.platform === 'reddit' ? await fetchReddit(w.query, w.community || undefined) : await fetchTwitter(w.query);
+                    }
+                    catch (officialErr) {
+                        logger.warn('social', `Official ${w.platform} API failed, trying fallbacks: ${officialErr?.message || officialErr}`);
+                    }
+                    if (!posts)
+                        posts = (await fetchViaFallbacks(w.platform, w.query, w.community || undefined)).posts;
                     const existing = await prisma.socialLead.findMany({
                         where: { platform: w.platform, externalId: { in: posts.map((p) => p.externalId) } },
                         select: { externalId: true },
@@ -277,7 +255,11 @@ export class SocialService {
             (await prisma.lead.create({
                 data: {
                     placeKey,
-                    name: post.platform === 'reddit' ? `u/${post.author}` : `@${post.author}`,
+                    name: post.author === 'unknown'
+                        ? `${post.platform === 'reddit' ? 'Reddit' : 'X'}: ${(post.title || post.body).slice(0, 50)}`
+                        : post.platform === 'reddit'
+                            ? `u/${post.author}`
+                            : `@${post.author}`,
                     country: 'Online',
                     city: post.platform === 'reddit' ? 'Reddit' : 'Twitter/X',
                     website: post.url,

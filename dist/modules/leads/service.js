@@ -1,3 +1,4 @@
+import { notifyDiscord } from '../../services/discord.js';
 import ExcelJS from 'exceljs';
 import { prisma } from '../../db/prisma.js';
 import { extractEmailsFromWebsite } from '../../services/scraper.js';
@@ -136,10 +137,22 @@ export class LeadsService {
         if (!existing) {
             throw new AppError(`Lead with ID '${id}' not found`, 404);
         }
-        return prisma.lead.update({
+        const updated = await prisma.lead.update({
             where: { id },
             data,
         });
+        if (data?.status && data.status !== existing.status && ['hot', 'meeting', 'proposal', 'won', 'lost'].includes(String(data.status))) {
+            notifyDiscord({
+                title: `Lead → ${String(data.status).toUpperCase()}`,
+                description: existing.name,
+                color: data.status === 'lost' ? 0xef4444 : 0x10b981,
+                fields: [
+                    { name: 'Was', value: existing.status, inline: true },
+                    { name: 'City', value: [existing.city, existing.country].filter(Boolean).join(', ') || '-', inline: true },
+                ],
+            });
+        }
+        return updated;
     }
     /**
      * Automatically marks lead as contacted on WhatsApp or Email,

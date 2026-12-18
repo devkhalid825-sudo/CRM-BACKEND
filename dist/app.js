@@ -24,6 +24,7 @@ import { taskRoutes } from './modules/tasks/routes.js';
 import { whatsAppRoutes } from './modules/whatsapp/routes.js';
 import { aiRoutes } from './modules/ai/routes.js';
 import { socialRoutes } from './modules/social/routes.js';
+import { portalRoutes } from './modules/portal/routes.js';
 import { errorHandler } from './middleware/errorHandler.js';
 export const app = express();
 app.set('trust proxy', 1);
@@ -70,6 +71,7 @@ app.use('/api/tasks', taskRoutes);
 app.use('/api/whatsapp', whatsAppRoutes);
 app.use('/api/ai', aiRoutes);
 app.use('/api/social', socialRoutes);
+app.use('/api/portal', portalRoutes);
 app.use('/api', chatRoutes);
 // Global Error Handler
 app.use(errorHandler);

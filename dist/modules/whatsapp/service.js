@@ -1,3 +1,4 @@
+import { notifyDiscord } from '../../services/discord.js';
 import path from 'path';
 import fs from 'fs';
 import QRCode from 'qrcode';
@@ -139,6 +140,50 @@ export class WhatsAppService {
             name: preSavedName,
         };
         sessions.set(userId, session);
+        // Incoming replies: log on the matching lead's timeline and alert Discord
+        sock.ev.on('messages.upsert', async (evt) => {
+            try {
+                if (evt?.type !== 'notify')
+                    return;
+                for (const m of evt.messages || []) {
+                    const jid = m?.key?.remoteJid || '';
+                    if (m?.key?.fromMe || !jid.endsWith('@s.whatsapp.net'))
+                        continue;
+                    const msg = m.message || {};
+                    const text = msg.conversation || msg.extendedTextMessage?.text || msg.imageMessage?.caption || msg.videoMessage?.caption || '';
+                    const digits = jid.split('@')[0].split(':')[0];
+                    if (!digits)
+                        continue;
+                    const lead = await prisma.lead.findFirst({
+                        where: { phoneNorm: { in: [`+${digits}`, digits] } },
+                        select: { id: true, name: true, ownerId: true },
+                    });
+                    if (!lead)
+                        continue; // only people we know as leads
+                    await prisma.leadEvent
+                        .create({
+                        data: {
+                            leadId: lead.id,
+                            type: 'whatsapp',
+                            actorId: 'lead',
+                            payload: { direction: 'inbound', text: text || '[media]', phone: digits, at: new Date().toISOString() },
+                        },
+                    })
+                        .catch(() => { });
+                    notifyDiscord({
+                        title: '💬 WhatsApp reply received',
+                        description: text ? text.slice(0, 500) : '[media message]',
+                        fields: [
+                            { name: 'Lead', value: lead.name, inline: true },
+                            { name: 'Phone', value: `+${digits}`, inline: true },
+                        ],
+                    });
+                }
+            }
+            catch (err) {
+                logger.warn('whatsapp', `inbound handler failed: ${err.message}`);
+            }
+        });
         sock.ev.on('creds.update', async () => {
             try {
                 await saveCreds();
