@@ -12,8 +12,9 @@ export const authRateLimiter = rateLimit({
 });
 
 export const apiRateLimiter = rateLimit({
+  skip: (req) => req.path === '/health',
   windowMs: 15 * 60 * 1000,
-  max: 1000,
+  max: 3000,
   standardHeaders: true,
   legacyHeaders: false,
   message: {

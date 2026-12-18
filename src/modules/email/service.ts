@@ -1,6 +1,7 @@
 import { prisma } from '../../db/prisma.js';
 import { encrypt, decrypt } from '../../services/crypto.js';
 import { logger } from '../../services/logger.js';
+import nodemailer from 'nodemailer';
 
 export interface SendEmailInput {
   leadId?: string;
@@ -38,7 +39,7 @@ async function dispatchExternalEmail(options: {
   subject: string;
   html: string;
   text?: string;
-}): Promise<{ delivered: boolean; provider?: string; error?: string }> {
+}): Promise<{ delivered: boolean; provider?: string; providerMessageId?: string; error?: string; configured: boolean }> {
   let resendKey = process.env.RESEND_API_KEY;
   let brevoKey = process.env.BREVO_API_KEY;
 
@@ -69,15 +70,15 @@ async function dispatchExternalEmail(options: {
           text: options.text,
         }),
       });
-      if (res.ok) {
-        logger.info('email', `Delivered real email to ${options.to} via Resend`);
-        return { delivered: true, provider: 'resend' };
-      }
       const data: any = await res.json().catch(() => ({}));
+      if (res.ok) {
+        logger.info('email', `Accepted email to ${options.to} via Resend`);
+        return { delivered: true, provider: 'resend', providerMessageId: data.id, configured: true };
+      }
       logger.warn('email', `Resend delivery failed for ${options.to}: ${data.message || res.status}`);
-      return { delivered: false, error: data.message || `HTTP ${res.status}` };
+      return { delivered: false, provider: 'resend', error: `Resend: ${data.message || `HTTP ${res.status}`}`, configured: true };
     } catch (err: any) {
-      return { delivered: false, error: err.message };
+      return { delivered: false, provider: 'resend', error: `Resend: ${err.message}`, configured: true };
     }
   }
 
@@ -102,22 +103,154 @@ async function dispatchExternalEmail(options: {
           textContent: options.text,
         }),
       });
-      if (res.ok) {
-        logger.info('email', `Delivered real email to ${options.to} via Brevo`);
-        return { delivered: true, provider: 'brevo' };
-      }
       const data: any = await res.json().catch(() => ({}));
-      return { delivered: false, error: data.message || `HTTP ${res.status}` };
+      if (res.ok) {
+        logger.info('email', `Accepted email to ${options.to} via Brevo`);
+        return { delivered: true, provider: 'brevo', providerMessageId: data.messageId, configured: true };
+      }
+      return { delivered: false, provider: 'brevo', error: `Brevo: ${data.message || `HTTP ${res.status}`}`, configured: true };
     } catch (err: any) {
-      return { delivered: false, error: err.message };
+      return { delivered: false, provider: 'brevo', error: `Brevo: ${err.message}`, configured: true };
     }
   }
 
   logger.warn('email', `No external SMTP/Resend configured. Email saved in CRM database as internal record for: ${options.to}`);
-  return { delivered: false, error: 'No external SMTP or Resend/Brevo API key configured in .env' };
+  return { delivered: false, configured: false, error: 'No email provider (Resend/Brevo API key) is configured on the server, so nothing was actually sent.' };
 }
 
+/**
+ * Send through the member's own mailbox (Gmail App Password or any SMTP server).
+ * credentials JSON: gmail -> { appPassword } (or { pass }); smtp -> { host, port, user, pass, secure? }
+ */
+async function dispatchViaAccount(
+  account: { provider: string; email: string; senderName: string; credentialsEnc: string },
+  options: { to: string; subject: string; html: string; text?: string }
+): Promise<{ delivered: boolean; provider?: string; providerMessageId?: string; error?: string; configured: boolean }> {
+  let creds: any;
+  try {
+    creds = JSON.parse(decrypt(account.credentialsEnc));
+  } catch {
+    return { delivered: false, configured: true, provider: account.provider, error: 'Saved mailbox credentials could not be read. Re-add the account.' };
+  }
+  const isGmail = account.provider === 'gmail';
+  const user = creds.user || account.email;
+  const pass = String(creds.appPassword || creds.pass || '').replace(/\s+/g, '');
+  if (!pass) return { delivered: false, configured: true, provider: account.provider, error: 'Mailbox has no password saved.' };
+  try {
+    const transport = nodemailer.createTransport(
+      isGmail
+        ? { host: 'smtp.gmail.com', port: 465, secure: true, auth: { user, pass } }
+        : { host: creds.host, port: Number(creds.port) || 587, secure: creds.secure ?? Number(creds.port) === 465, auth: { user, pass } }
+    );
+    const info = await transport.sendMail({
+      from: `"${account.senderName.replace(/"/g, '')}" <${account.email}>`,
+      to: options.to,
+      subject: options.subject,
+      html: options.html,
+      text: options.text,
+    });
+    logger.info('email', `Sent email to ${options.to} via ${account.provider} mailbox ${account.email}`);
+    return { delivered: true, configured: true, provider: account.provider, providerMessageId: String(info.messageId || '') };
+  } catch (err: any) {
+    const hint = isGmail && /Invalid login|535|Username and Password/i.test(err.message)
+      ? ' (use a 16-character Google App Password; 2-step verification must be on)'
+      : '';
+    return { delivered: false, configured: true, provider: account.provider, error: `${account.provider}: ${err.message}${hint}` };
+  }
+}
+
+export async function isEmailProviderConfigured(): Promise<boolean> {
+  if (process.env.RESEND_API_KEY || process.env.BREVO_API_KEY) return true;
+  try {
+    const { keyPool } = await import('../../services/keyPool.js');
+    return (
+      (await keyPool.getAvailableKeys('brevo')).length > 0 || (await keyPool.getAvailableKeys('resend')).length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+export type BulkAudience = 'not_emailed' | 'all' | 'status_new' | 'selected';
+
+const bulkRunning = new Set<string>();
+
 export class EmailService {
+  /** Leads that have at least one valid email, filtered by audience */
+  async resolveBulkAudience(audience: BulkAudience, leadIds?: string[], limit = 100) {
+    const where: any = { archivedAt: null };
+    if (audience === 'selected') where.id = { in: leadIds || [] };
+    if (audience === 'status_new') where.status = 'new';
+    const leads = await prisma.lead.findMany({ where, orderBy: { createdAt: 'desc' }, take: 5000 });
+
+    let alreadyEmailed = new Set<string>();
+    if (audience === 'not_emailed') {
+      const sent = await prisma.emailMessage.findMany({
+        where: { direction: 'outbound', leadId: { not: null } },
+        select: { leadId: true },
+        distinct: ['leadId'],
+      });
+      alreadyEmailed = new Set(sent.map((m) => m.leadId as string));
+    }
+
+    const out: { id: string; name: string; email: string }[] = [];
+    for (const l of leads) {
+      if (alreadyEmailed.has(l.id)) continue;
+      const list = Array.isArray(l.emails) ? (l.emails as unknown[]) : [];
+      const email = list.map((e) => String(e).trim()).find((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e));
+      if (email) out.push({ id: l.id, name: l.name, email });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  /** Sends in the background (slowly, to protect sender reputation). Returns the number queued. */
+  async startBulkSend(input: {
+    userId: string;
+    audience: BulkAudience;
+    leadIds?: string[];
+    limit?: number;
+    subject: string;
+    bodyText: string;
+  }) {
+    if (bulkRunning.has(input.userId)) throw new Error('A bulk send is already running for your account');
+    const limit = Math.min(Math.max(input.limit || 100, 1), 200);
+    const targets = await this.resolveBulkAudience(input.audience, input.leadIds, limit);
+    if (targets.length === 0) return { queued: 0 };
+
+    const html = input.bodyText
+      .split(/\n{2,}/)
+      .map((p) => `<p>${p.replace(/\n/g, '<br>')}</p>`)
+      .join('');
+
+    bulkRunning.add(input.userId);
+    (async () => {
+      let ok = 0;
+      let failed = 0;
+      for (const t of targets) {
+        try {
+          await this.sendEmail({
+            leadId: t.id,
+            userId: input.userId,
+            to: t.email,
+            subject: input.subject,
+            bodyText: input.bodyText,
+            bodyHtml: html,
+          });
+          ok++;
+        } catch (e: any) {
+          failed++;
+          logger.warn('email', `Bulk send to ${t.email} failed: ${e?.message}`);
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      logger.info('email', `Bulk send finished: ${ok} sent, ${failed} failed`);
+      bulkRunning.delete(input.userId);
+    })().catch(() => bulkRunning.delete(input.userId));
+
+    return { queued: targets.length };
+  }
+
   /**
    * Seed default sales email templates if none exist
    */
@@ -202,16 +335,20 @@ export class EmailService {
       }
     }
 
-    // Dispatch real external email if Resend or Brevo is configured
-    const dispatchResult = await dispatchExternalEmail({
-      from: fromEmail,
-      to: input.to,
-      subject,
-      html: bodyHtml,
-      text: bodyText,
-    });
+    // Member's own Gmail/SMTP mailbox wins when set as default; otherwise Resend/Brevo from the server env
+    const dispatchResult =
+      account && (account.provider === 'gmail' || account.provider === 'smtp')
+        ? await dispatchViaAccount(account, { to: input.to, subject, html: bodyHtml, text: bodyText })
+        : await dispatchExternalEmail({
+            from: fromEmail,
+            to: input.to,
+            subject,
+            html: bodyHtml,
+            text: bodyText,
+          });
 
-    const messageStatus = dispatchResult.delivered ? 'sent' : 'mock_sent';
+    // sent = provider accepted it; failed = provider rejected it; mock_sent = no provider configured
+    const messageStatus = dispatchResult.delivered ? 'sent' : dispatchResult.configured ? 'failed' : 'mock_sent';
 
     // Save EmailMessage record
     const message = await prisma.emailMessage.create({
@@ -225,7 +362,11 @@ export class EmailService {
         bodyHtml,
         bodyText,
         status: messageStatus,
-        messageId: `msg_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+        error: dispatchResult.error || null,
+        // "<provider>:<provider message id>" so the real delivery status can be looked up later
+        messageId: dispatchResult.providerMessageId
+          ? `${dispatchResult.provider}:${dispatchResult.providerMessageId}`
+          : `msg_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
       },
     });
 
@@ -268,8 +409,77 @@ export class EmailService {
     return {
       ...message,
       delivered: dispatchResult.delivered,
-      deliveryNotice: dispatchResult.delivered ? 'Sent via live mail provider' : dispatchResult.error,
+      deliveryNotice: dispatchResult.delivered ? `Accepted by ${dispatchResult.provider}. Delivery status will update shortly.` : dispatchResult.error,
     };
+  }
+
+  /**
+   * Ask the mail provider what really happened to a message (delivered / bounced / spam ...)
+   * and store it on the message.
+   */
+  async refreshStatus(id: string) {
+    const msg = await prisma.emailMessage.findUnique({ where: { id } });
+    if (!msg) throw new Error('Email not found');
+    const m = (msg.messageId || '').match(/^(resend|brevo):(.+)$/);
+    if (!m || msg.direction !== 'outbound') return msg; // nothing to track
+    const [, provider, pid] = m;
+
+    let resendKey = process.env.RESEND_API_KEY;
+    let brevoKey = process.env.BREVO_API_KEY;
+    try {
+      const { keyPool } = await import('../../services/keyPool.js');
+      if (!resendKey) resendKey = (await keyPool.getAvailableKeys('resend'))[0]?.rawKey;
+      if (!brevoKey) brevoKey = (await keyPool.getAvailableKeys('brevo'))[0]?.rawKey;
+    } catch {}
+
+    let status = msg.status;
+    let error: string | null = msg.error;
+    try {
+      if (provider === 'resend' && resendKey) {
+        const res = await fetch(`https://api.resend.com/emails/${encodeURIComponent(pid)}`, {
+          headers: { Authorization: `Bearer ${resendKey}` },
+        });
+        const data: any = await res.json().catch(() => ({}));
+        if (res.ok) {
+          const map: Record<string, string> = {
+            delivered: 'delivered',
+            opened: 'delivered',
+            clicked: 'delivered',
+            bounced: 'bounced',
+            complained: 'spam',
+            delivery_delayed: 'delayed',
+            sent: 'sent',
+            failed: 'failed',
+          };
+          status = map[data.last_event] || msg.status;
+          if (status === 'bounced') error = 'Recipient server rejected the email (bounced). The address may not exist.';
+          if (status === 'spam') error = 'Recipient marked this email as spam.';
+          if (status === 'delayed') error = 'Delivery delayed — the recipient server has not accepted it yet.';
+        }
+      } else if (provider === 'brevo' && brevoKey) {
+        const res = await fetch(
+          `https://api.brevo.com/v3/smtp/statistics/events?messageId=${encodeURIComponent(pid)}&limit=50`,
+          { headers: { 'api-key': brevoKey } }
+        );
+        const data: any = await res.json().catch(() => ({}));
+        if (res.ok) {
+          const events: string[] = (data.events || []).map((e: any) => String(e.event));
+          const has = (...n: string[]) => n.some((x) => events.includes(x));
+          if (has('spam')) { status = 'spam'; error = 'Recipient marked this email as spam.'; }
+          else if (has('hardBounces', 'invalid')) { status = 'bounced'; error = 'Recipient address is invalid or rejected the email (hard bounce).'; }
+          else if (has('softBounces', 'blocked')) { status = 'bounced'; error = 'Recipient server temporarily rejected or blocked the email.'; }
+          else if (has('delivered', 'opened', 'clicks', 'uniqueOpened')) { status = 'delivered'; error = null; }
+          else if (has('deferred')) { status = 'delayed'; error = 'Delivery deferred — the recipient server has not accepted it yet.'; }
+        }
+      }
+    } catch (err: any) {
+      logger.warn('email', `Status refresh failed for ${id}: ${err.message}`);
+    }
+
+    if (status !== msg.status || error !== msg.error) {
+      return prisma.emailMessage.update({ where: { id }, data: { status, error } });
+    }
+    return msg;
   }
 
   /**
@@ -316,6 +526,26 @@ export class EmailService {
    * Add email account credentials (encrypted)
    */
   async addEmailAccount(input: AddEmailAccountInput) {
+    // Prove the mailbox login works BEFORE saving, so the user gets an immediate, clear error.
+    if (input.provider === 'gmail' || input.provider === 'smtp') {
+      const c: any = input.credentials || {};
+      const pass = String(c.appPassword || c.pass || '').replace(/\s+/g, '');
+      const user = c.user || input.email;
+      const transport = nodemailer.createTransport(
+        input.provider === 'gmail'
+          ? { host: 'smtp.gmail.com', port: 465, secure: true, auth: { user, pass } }
+          : { host: c.host, port: Number(c.port) || 587, secure: c.secure ?? Number(c.port) === 465, auth: { user, pass } }
+      );
+      try {
+        await transport.verify();
+      } catch (err: any) {
+        throw new Error(
+          `Mailbox login failed: ${err.message}` +
+            (input.provider === 'gmail' ? ' — use a 16-character Google App Password (Google Account → Security → 2-Step Verification → App passwords).' : '')
+        );
+      }
+      input.credentials = { ...c, appPassword: undefined, pass };
+    }
     const credentialsEnc = encrypt(JSON.stringify(input.credentials));
 
     if (input.isDefault) {
@@ -325,7 +555,7 @@ export class EmailService {
       });
     }
 
-    return prisma.emailAccount.create({
+    const created = await prisma.emailAccount.create({
       data: {
         userId: input.userId,
         provider: input.provider,
@@ -335,6 +565,14 @@ export class EmailService {
         isDefault: input.isDefault ?? true,
       },
     });
+    // never send the encrypted credentials back to the browser
+    const { credentialsEnc: _omit, ...safe } = created;
+    return safe;
+  }
+
+  async removeEmailAccount(userId: string, id: string) {
+    await prisma.emailAccount.deleteMany({ where: { id, userId } });
+    return { success: true };
   }
 
   /**

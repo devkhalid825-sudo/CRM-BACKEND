@@ -44,25 +44,82 @@ export function isCompetitorOrSelfBuilder(name, category = '', website = '') {
     const text = `${name} ${category} ${website}`.toLowerCase();
     return COMPETITOR_NEGATIVE_KEYWORDS.some((kw) => text.includes(kw));
 }
-function resolveCityCoords(cityName) {
-    if (!cityName)
-        return { lat: 25.2048, lng: 55.2708 };
-    const lower = cityName.toLowerCase().trim();
-    const cityMap = {
-        dubai: { lat: 25.2048, lng: 55.2708 },
-        'abu dhabi': { lat: 24.4539, lng: 54.3773 },
-        sharjah: { lat: 25.3463, lng: 55.4209 },
-        karachi: { lat: 24.8607, lng: 67.0011 },
-        lahore: { lat: 31.5204, lng: 74.3587 },
-        islamabad: { lat: 33.6844, lng: 73.0479 },
-        riyadh: { lat: 24.7136, lng: 46.6753 },
-        jeddah: { lat: 21.4858, lng: 39.1925 },
-        london: { lat: 51.5074, lng: -0.1278 },
-        'new york': { lat: 40.7128, lng: -74.006 },
-        toronto: { lat: 43.6532, lng: -79.3832 },
-        sydney: { lat: -33.8688, lng: 151.2093 },
-    };
-    return cityMap[lower] || { lat: 25.2048, lng: 55.2708 };
+const KNOWN_CITY_COORDS = {
+    dubai: { lat: 25.2048, lng: 55.2708 },
+    'abu dhabi': { lat: 24.4539, lng: 54.3773 },
+    sharjah: { lat: 25.3463, lng: 55.4209 },
+    karachi: { lat: 24.8607, lng: 67.0011 },
+    lahore: { lat: 31.5204, lng: 74.3587 },
+    islamabad: { lat: 33.6844, lng: 73.0479 },
+    riyadh: { lat: 24.7136, lng: 46.6753 },
+    jeddah: { lat: 21.4858, lng: 39.1925 },
+    london: { lat: 51.5074, lng: -0.1278 },
+    'new york': { lat: 40.7128, lng: -74.006 },
+    toronto: { lat: 43.6532, lng: -79.3832 },
+    sydney: { lat: -33.8688, lng: 151.2093 },
+};
+const geocodeCache = new Map();
+/**
+ * Resolve ANY city/area worldwide to coordinates: saved City table -> built-in list -> OpenStreetMap
+ * Nominatim (free). Never silently falls back to another city (previously unknown cities were
+ * searched in Dubai, which returned wrong leads).
+ */
+async function resolveCityCoords(cityName, country) {
+    const name = (cityName || '').trim();
+    if (!name) {
+        throw new Error('City / location is required');
+    }
+    const key = `${country || ''}|${name.toLowerCase()}`;
+    const cached = geocodeCache.get(key);
+    if (cached)
+        return cached;
+    const cityDoc = await prisma.city
+        .findFirst({
+        where: {
+            name: { equals: name, mode: 'insensitive' },
+            ...(country ? { countryCode: country } : {}),
+        },
+    })
+        .catch(() => null);
+    if (cityDoc) {
+        const c = { lat: cityDoc.lat, lng: cityDoc.lng };
+        geocodeCache.set(key, c);
+        return c;
+    }
+    const known = KNOWN_CITY_COORDS[name.toLowerCase()];
+    if (known) {
+        geocodeCache.set(key, known);
+        return known;
+    }
+    try {
+        const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(name)}` +
+            (country ? `&countrycodes=${encodeURIComponent(country.toLowerCase())}` : '');
+        const res = await fetch(url, { headers: { 'User-Agent': 'global-lead-crm/1.0', 'Accept-Language': 'en' } });
+        if (res.ok) {
+            const arr = await res.json();
+            if (arr[0]?.lat && arr[0]?.lon) {
+                const c = { lat: Number(arr[0].lat), lng: Number(arr[0].lon) };
+                geocodeCache.set(key, c);
+                return c;
+            }
+        }
+    }
+    catch (err) {
+        logger.warn('finder', `Geocoding failed for "${name}": ${err.message}`);
+    }
+    throw new Error(`Could not find location "${name}"${country ? ` in ${country}` : ''}. Check the spelling or try a bigger nearby city.`);
+}
+// Radius (km) -> grid. Bigger radius uses bigger cells so the job stays a sane size (providers cap cell radius ~4-5km).
+export const MAX_SEARCH_RADIUS_KM = 50;
+const MAX_CELLS = 600;
+function buildGrid(lat, lng, radiusKm) {
+    const radius = Math.min(Math.max(Number(radiusKm) || 8, 1), MAX_SEARCH_RADIUS_KM);
+    let cellSize = radius <= 10 ? 2 : 4;
+    let cells = generateGeoGrid(lat, lng, radius, cellSize);
+    if (cells.length > MAX_CELLS) {
+        cells = generateGeoGrid(lat, lng, radius, 4).slice(0, MAX_CELLS);
+    }
+    return cells;
 }
 export class FinderService {
     /**
@@ -70,19 +127,8 @@ export class FinderService {
      */
     async estimateJob(input) {
         // 1. Get city coordinates
-        const defaultCoords = resolveCityCoords(input.city);
-        let lat = defaultCoords.lat;
-        let lng = defaultCoords.lng;
-        if (input.city) {
-            const cityDoc = await prisma.city.findFirst({
-                where: { name: { equals: input.city, mode: 'insensitive' } },
-            });
-            if (cityDoc) {
-                lat = cityDoc.lat;
-                lng = cityDoc.lng;
-            }
-        }
-        const cells = generateGeoGrid(lat, lng, 8, 2); // 8km radius, 2km cells
+        const { lat, lng } = await resolveCityCoords(input.city, input.country);
+        const cells = buildGrid(lat, lng, input.radiusKm);
         // 2. Count keywords
         const cat = await prisma.category.findUnique({ where: { id: input.categoryId } }).catch(() => null);
         const keywordsList = [];
@@ -109,19 +155,8 @@ export class FinderService {
      */
     async createJob(createdBy, input) {
         const estimate = await this.estimateJob(input);
-        const defaultCoords = resolveCityCoords(input.city);
-        let lat = defaultCoords.lat;
-        let lng = defaultCoords.lng;
-        if (input.city) {
-            const cityDoc = await prisma.city.findFirst({
-                where: { name: { equals: input.city, mode: 'insensitive' } },
-            });
-            if (cityDoc) {
-                lat = cityDoc.lat;
-                lng = cityDoc.lng;
-            }
-        }
-        const cells = generateGeoGrid(lat, lng, 8, 2);
+        const { lat, lng } = await resolveCityCoords(input.city, input.country);
+        const cells = buildGrid(lat, lng, input.radiusKm);
         const cat = await prisma.category.findUnique({ where: { id: input.categoryId } }).catch(() => null);
         const keywordsList = [];
         if (cat?.keywords && Array.isArray(cat.keywords)) {
@@ -300,10 +335,10 @@ export class FinderService {
                         tags.push('Meta Integrated');
                     if (metaInfo?.hasMetaPixel)
                         tags.push('Meta Pixel Active');
-                    else if (item.website)
+                    else if (item.website && metaInfo && !metaInfo.scanFailed)
                         tags.push('Missing Meta Pixel');
-                    if (metaInfo?.runningAds)
-                        tags.push('Meta Ads Active');
+                    else if (item.website)
+                        tags.push('Pixel Unchecked');
                     await prisma.lead.create({
                         data: {
                             placeKey,

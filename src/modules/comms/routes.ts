@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { commsController } from './controller.js';
 import { authenticateToken } from '../../middleware/auth.js';
+import { getDiscordWebhook, setDiscordWebhook, isValidWebhook, postToWebhook } from '../../services/discord.js';
 
 export const commsRoutes = Router();
 
@@ -10,47 +11,45 @@ commsRoutes.post('/call', (req, res) => commsController.call(req, res));
 commsRoutes.post('/whatsapp', (req, res) => commsController.whatsapp(req, res));
 commsRoutes.get('/status', (req, res) => commsController.status(req, res));
 
-// Test Discord Webhook connection & send verification ping
-commsRoutes.post('/discord-test', async (req: any, res: any) => {
-  try {
-    const { webhookUrl } = req.body;
-    if (!webhookUrl || !webhookUrl.startsWith('https://discord.com/api/webhooks/')) {
-      return res.status(400).json({ success: false, error: 'Please provide a valid Discord webhook URL' });
-    }
+// ---- Discord (webhook is stored encrypted on the server, not in the browser) ----
+commsRoutes.get('/discord', async (_req: any, res: any) => {
+  const url = await getDiscordWebhook();
+  res.json({ success: true, data: { connected: !!url, masked: url ? url.replace(/\/[\w-]{8,}$/, '/••••••••') : null } });
+});
 
-    const discordPayload = {
-      username: 'Global CRM Bot',
-      avatar_url: 'https://cdn-icons-png.flaticon.com/512/4712/4712038.png',
-      embeds: [
-        {
-          title: '✅ Global CRM Connected to Discord',
-          description: 'Real-time notifications are now active! You will receive instant alerts for **Hot Leads**, **Booked Strategy Meetings**, and **WhatsApp Replies** in this channel.',
-          color: 0x10b981, // Emerald Green
-          fields: [
-            { name: 'Workspace', value: 'Global Lead CRM', inline: true },
-            { name: 'Tested By', value: req.user?.name || 'Admin', inline: true },
-            { name: 'Status', value: 'Active & Verified', inline: true },
-          ],
-          timestamp: new Date().toISOString(),
-        },
-      ],
-    };
-
-    const response = await fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(discordPayload),
-    });
-
-    if (!response.ok) {
-      const errText = await response.text();
-      return res.status(400).json({ success: false, error: `Discord rejected webhook: ${errText}` });
-    }
-
-    res.json({ success: true, message: 'Discord test notification sent successfully!' });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+commsRoutes.put('/discord', async (req: any, res: any) => {
+  if (req.user?.role !== 'admin' && req.user?.role !== 'manager') {
+    return res.status(403).json({ success: false, error: 'Only admins/managers can change integrations' });
   }
+  const webhookUrl = String(req.body?.webhookUrl || '').trim();
+  if (!isValidWebhook(webhookUrl)) {
+    return res.status(400).json({ success: false, error: 'Please provide a valid Discord webhook URL (https://discord.com/api/webhooks/...)' });
+  }
+  await setDiscordWebhook(webhookUrl, req.user?.id);
+  res.json({ success: true, message: 'Discord connected' });
+});
+
+commsRoutes.delete('/discord', async (req: any, res: any) => {
+  if (req.user?.role !== 'admin' && req.user?.role !== 'manager') {
+    return res.status(403).json({ success: false, error: 'Only admins/managers can change integrations' });
+  }
+  await setDiscordWebhook(null);
+  res.json({ success: true, message: 'Discord disconnected' });
+});
+
+// Send a verification ping (uses the URL in the body, or the saved one)
+commsRoutes.post('/discord-test', async (req: any, res: any) => {
+  const webhookUrl = String(req.body?.webhookUrl || '').trim() || (await getDiscordWebhook()) || '';
+  if (!isValidWebhook(webhookUrl)) {
+    return res.status(400).json({ success: false, error: 'Please provide a valid Discord webhook URL' });
+  }
+  const r = await postToWebhook(webhookUrl, {
+    title: '✅ Global CRM connected to Discord',
+    description: 'You will now get alerts here for new meetings, lead status changes and proposal activity.',
+    fields: [{ name: 'Tested by', value: req.user?.name || 'Admin', inline: true }],
+  });
+  if (!r.ok) return res.status(400).json({ success: false, error: r.error });
+  res.json({ success: true, message: 'Discord test notification sent successfully!' });
 });
 
 // Test Facebook / Meta Pixel or Graph Token

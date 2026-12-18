@@ -123,6 +123,36 @@ export declare class ProposalsService {
         acceptedAt: Date | null;
     }>;
     /**
+     * Email the proposal (with public client-portal link) to the lead and mark it as sent.
+     */
+    sendProposalEmail(proposalId: string, userId: string, toOverride?: string): Promise<{
+        to: string;
+        link: string;
+        delivered: boolean;
+        notice: any;
+    }>;
+    /**
+     * Create proposals automatically for random (or chosen) leads, optionally emailing each one.
+     */
+    autoGenerateBatch(input: {
+        userId: string;
+        count: number;
+        autoSend: boolean;
+        leadIds?: string[];
+        useAI?: boolean;
+    }): Promise<{
+        requested: number;
+        created: number;
+        emailed: number;
+        results: {
+            leadId: string;
+            leadName: string;
+            proposalId?: string;
+            sent?: boolean;
+            note?: string;
+        }[];
+    }>;
+    /**
      * Generate Proposal Scope & Items with Gemini AI
      */
     generateAIProposalDraft(leadId: string): Promise<{

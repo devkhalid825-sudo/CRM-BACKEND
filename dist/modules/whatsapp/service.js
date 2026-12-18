@@ -7,6 +7,7 @@ import { logger } from '../../services/logger.js';
 // Prevent Node TLS / SSL leaf certificate rejections on EC2 and proxy connections
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 const sessions = new Map();
+const reconnectAttempts = new Map();
 // Ensure base storage directory for sessions reliably
 function getSessionsBaseDir() {
     const inAppsApi = path.resolve(process.cwd(), 'apps', 'api', 'data', 'wa-sessions');
@@ -53,7 +54,7 @@ export class WhatsAppService {
     /**
      * Start WhatsApp session and return QR code
      */
-    async startSession(userId, forceFresh = false) {
+    async startSession(userId, forceFresh = false, isReconnect = false) {
         let session = sessions.get(userId);
         const baseDir = getSessionsBaseDir();
         const userDir = path.join(baseDir, userId);
@@ -73,7 +74,9 @@ export class WhatsAppService {
             }
             catch { }
         }
-        else {
+        else if (!isReconnect) {
+            // Normal call: reuse a live session. A reconnect (after restartRequired / drop) must NEVER
+            // take this shortcut, otherwise the dead socket is kept and WhatsApp never finishes linking.
             if (session && session.status === 'connected' && session.socket) {
                 return { status: 'connected', phone: session.phone, name: session.name, qrCodeUrl: null };
             }
@@ -170,6 +173,7 @@ export class WhatsAppService {
                     session.phone = cleanPhone;
                     session.name = sock.user?.name || state.creds?.me?.name || 'WhatsApp User';
                     session.qrCodeUrl = null;
+                    reconnectAttempts.delete(userId);
                     try {
                         await saveCreds();
                     }
@@ -188,10 +192,24 @@ export class WhatsAppService {
                     logger.info('whatsapp', `Connection closed for user ${userId}, statusCode: ${statusCode}, shouldReconnect: ${shouldReconnect}`);
                     if (shouldReconnect) {
                         session.status = 'connecting';
-                        // Reconnect after brief pause (1.2s) to allow handshake and creds to settle
-                        setTimeout(() => {
-                            this.startSession(userId).catch(() => { });
-                        }, 1200);
+                        session.qrCodeUrl = null; // stale QR must not block the reconnect
+                        reconnectAttempts.set(userId, (reconnectAttempts.get(userId) || 0) + 1);
+                        if ((reconnectAttempts.get(userId) || 0) > 8) {
+                            logger.warn('whatsapp', `Too many reconnect attempts for user ${userId}, giving up`);
+                            session.status = 'disconnected';
+                            reconnectAttempts.delete(userId);
+                        }
+                        else {
+                            // Reconnect after brief pause (1.2s) to allow handshake and creds to settle
+                            setTimeout(() => {
+                                if (!sessions.has(userId)) {
+                                    logger.warn('whatsapp', `Reconnect skipped for ${userId}: session was removed`);
+                                    return; // user disconnected/reset meanwhile
+                                }
+                                logger.info('whatsapp', `Reconnecting user ${userId} (attempt ${reconnectAttempts.get(userId)})`);
+                                this.startSession(userId, false, true).catch((e) => logger.warn('whatsapp', `Reconnect failed for ${userId}: ${e?.message}`));
+                            }, 1200);
+                        }
                     }
                     else {
                         session.status = 'disconnected';

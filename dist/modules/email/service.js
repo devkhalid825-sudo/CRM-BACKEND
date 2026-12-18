@@ -82,7 +82,88 @@ async function dispatchExternalEmail(options) {
     logger.warn('email', `No external SMTP/Resend configured. Email saved in CRM database as internal record for: ${options.to}`);
     return { delivered: false, error: 'No external SMTP or Resend/Brevo API key configured in .env' };
 }
+export async function isEmailProviderConfigured() {
+    if (process.env.RESEND_API_KEY || process.env.BREVO_API_KEY)
+        return true;
+    try {
+        const { keyPool } = await import('../../services/keyPool.js');
+        return ((await keyPool.getAvailableKeys('brevo')).length > 0 || (await keyPool.getAvailableKeys('resend')).length > 0);
+    }
+    catch {
+        return false;
+    }
+}
+const bulkRunning = new Set();
 export class EmailService {
+    /** Leads that have at least one valid email, filtered by audience */
+    async resolveBulkAudience(audience, leadIds, limit = 100) {
+        const where = { archivedAt: null };
+        if (audience === 'selected')
+            where.id = { in: leadIds || [] };
+        if (audience === 'status_new')
+            where.status = 'new';
+        const leads = await prisma.lead.findMany({ where, orderBy: { createdAt: 'desc' }, take: 5000 });
+        let alreadyEmailed = new Set();
+        if (audience === 'not_emailed') {
+            const sent = await prisma.emailMessage.findMany({
+                where: { direction: 'outbound', leadId: { not: null } },
+                select: { leadId: true },
+                distinct: ['leadId'],
+            });
+            alreadyEmailed = new Set(sent.map((m) => m.leadId));
+        }
+        const out = [];
+        for (const l of leads) {
+            if (alreadyEmailed.has(l.id))
+                continue;
+            const list = Array.isArray(l.emails) ? l.emails : [];
+            const email = list.map((e) => String(e).trim()).find((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e));
+            if (email)
+                out.push({ id: l.id, name: l.name, email });
+            if (out.length >= limit)
+                break;
+        }
+        return out;
+    }
+    /** Sends in the background (slowly, to protect sender reputation). Returns the number queued. */
+    async startBulkSend(input) {
+        if (bulkRunning.has(input.userId))
+            throw new Error('A bulk send is already running for your account');
+        const limit = Math.min(Math.max(input.limit || 100, 1), 200);
+        const targets = await this.resolveBulkAudience(input.audience, input.leadIds, limit);
+        if (targets.length === 0)
+            return { queued: 0 };
+        const html = input.bodyText
+            .split(/\n{2,}/)
+            .map((p) => `<p>${p.replace(/\n/g, '<br>')}</p>`)
+            .join('');
+        bulkRunning.add(input.userId);
+        (async () => {
+            let ok = 0;
+            let failed = 0;
+            for (const t of targets) {
+                try {
+                    await this.sendEmail({
+                        leadId: t.id,
+                        userId: input.userId,
+                        to: t.email,
+                        subject: input.subject,
+                        bodyText: input.bodyText,
+                        bodyHtml: html,
+                    });
+                    ok++;
+                }
+                catch (e) {
+                    failed++;
+                    logger.warn('email', `Bulk send to ${t.email} failed: ${e?.message}`);
+                }
+                await new Promise((r) => setTimeout(r, 1500));
+            }
+            logger.info('email', `Bulk send finished: ${ok} sent, ${failed} failed`);
+            bulkRunning.delete(input.userId);
+        })().catch(() => bulkRunning.delete(input.userId));
+        return { queued: targets.length };
+    }
     /**
      * Seed default sales email templates if none exist
      */

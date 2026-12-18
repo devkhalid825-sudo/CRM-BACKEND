@@ -7,16 +7,35 @@ export interface ScheduleMeetingInput {
     meetLink?: string;
     notes?: string;
 }
-/**
- * Generates a strictly valid Google Meet format room code: xxx-yyyy-zzz
- * Google Meet requires exactly 10 lowercase letters separated by two hyphens.
- */
-export declare function generateValidGoogleMeetCode(): string;
+/** Random unguessable room code for the CRM's own call rooms (served at /room/<code>). */
+export declare function generateRoomCode(): string;
+export interface InviteResult {
+    to: string;
+    delivered: boolean;
+    notice?: string;
+}
 export declare class MeetingsService {
     /**
-     * Schedule a meeting with a lead with guaranteed valid Google Meet or Video Room URL
+     * Email the room link + time to the participant (the receiver).
+     * Never throws: scheduling must succeed even if mail is not configured.
      */
-    scheduleMeeting(input: ScheduleMeetingInput): Promise<{
+    sendInvite(meeting: {
+        id: string;
+        title: string;
+        startTime: Date;
+        meetLink: string | null;
+        leadId: string;
+    }, to: string, userId: string, recipientName?: string): Promise<InviteResult>;
+    /** Resend the invite for an existing meeting (to a given address, or the lead's first email). */
+    resendInvite(id: string, userId: string, email?: string): Promise<InviteResult>;
+    /**
+     * Schedule a meeting with a lead with a CRM-hosted video room link
+     */
+    scheduleMeeting(input: ScheduleMeetingInput & {
+        inviteEmail?: string;
+        guestName?: string;
+    }): Promise<{
+        invite: InviteResult | null;
         status: string;
         createdAt: Date;
         updatedAt: Date;

@@ -4,16 +4,11 @@ import { logger } from './logger.js';
  */
 export function detectAdsFromHtml(html, businessName) {
     const pixelIds = new Set();
-    // 1. Meta Pixel Detection patterns
-    const hasFbqInit = html.includes("fbq('init'") || html.includes('fbq("init"');
-    const hasFbEvents = html.includes('connect.facebook.net') || html.includes('fbevents.js');
-    const hasFbTr = html.includes('facebook.com/tr') || html.includes('facebook.com/tr?id=');
-    const hasFbp = html.includes('_fbp') || html.includes('facebook_pixel_id') || html.includes('facebook-jssdk');
-    // Extract pixel IDs
+    // 1. Meta Pixel Detection - strict: only real pixel signals (SDK/like-button/_fbp cookie name are NOT a pixel)
     const pixelIdRegexes = [
-        /fbq\(\s*['"]init['"]\s*,\s*['"](\d{10,20})['"]/gi,
-        /facebook\.com\/tr\?id=(\d{10,20})/gi,
-        /["']facebook_pixel_id["']\s*:\s*["'](\d{10,20})["']/gi,
+        /fbq\(\s*['"]init['"]\s*,\s*['"]?(\d{10,20})['"]?/gi,
+        /facebook\.com\/tr\/?\?[^"'\s>]*?id=(\d{10,20})/gi,
+        /["']facebook_pixel_id["']\s*:\s*["']?(\d{10,20})["']?/gi,
     ];
     for (const regex of pixelIdRegexes) {
         let match;
@@ -22,7 +17,10 @@ export function detectAdsFromHtml(html, businessName) {
                 pixelIds.add(match[1]);
         }
     }
-    const hasMetaPixel = hasFbqInit || hasFbEvents || hasFbTr || hasFbp || pixelIds.size > 0;
+    const hasFbqInit = /fbq\(\s*['"]init['"]/i.test(html);
+    const hasFbEventsScript = /connect\.facebook\.net\/[a-z_A-Z-]*\/fbevents\.js|\/fbevents\.js/i.test(html);
+    const hasFbTr = /facebook\.com\/tr\/?\?[^"'\s>]*id=\d+/i.test(html);
+    const hasMetaPixel = hasFbqInit || hasFbEventsScript || hasFbTr || pixelIds.size > 0;
     // 2. Meta OpenGraph tags
     const hasMetaTags = html.includes('property="og:site_name"') ||
         html.includes('property="fb:app_id"') ||
@@ -53,22 +51,20 @@ export function detectAdsFromHtml(html, businessName) {
     if (googleAdsMatch && googleAdsMatch[1]) {
         googleAdsId = googleAdsMatch[1];
     }
-    const hasGtm = html.includes('googletagmanager.com/gtm.js') || html.includes('GTM-');
+    const hasGtm = html.includes('googletagmanager.com/gtm.js') || /['"=/]GTM-[A-Z0-9]{4,}/.test(html);
     let gtmId;
-    const gtmMatch = html.match(/(GTM-[A-Z0-9]+)/);
+    const gtmMatch = html.match(/(GTM-[A-Z0-9]{4,})/);
     if (gtmMatch && gtmMatch[1]) {
         gtmId = gtmMatch[1];
     }
     const hasGoogleAnalytics = html.includes('google-analytics.com/analytics.js') ||
         html.includes('gtag(\'config\', \'G-') ||
         html.includes('gtag("config", "G-') ||
-        html.includes('UA-');
+        /['"]UA-\d{4,}-\d+['"]/.test(html);
     const runningGoogleAds = hasGoogleAdsTag || !!googleAdsId;
-    const runningMetaAds = hasMetaPixel;
+    // A pixel only proves tracking is installed, NOT that ads are running (that needs the Meta Ad Library API).
+    const runningMetaAds = false;
     const adPlatforms = [];
-    if (runningMetaAds) {
-        adPlatforms.push('Facebook', 'Instagram');
-    }
     if (runningGoogleAds) {
         adPlatforms.push('Google Search Ads', 'Google Display');
     }
@@ -94,6 +90,7 @@ export function detectAdsFromHtml(html, businessName) {
         googleTransparencyUrl,
         runningAds: runningMetaAds || runningGoogleAds,
         adPlatforms,
+        pixelMaybeViaGtm: !hasMetaPixel && hasGtm,
     };
 }
 /**
@@ -131,7 +128,7 @@ export async function scanLeadWebsiteForMeta(websiteUrl, businessName) {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
                 Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             },
-            signal: AbortSignal.timeout(4000),
+            signal: AbortSignal.timeout(8000),
             redirect: 'follow',
         });
         if (!res.ok) {
@@ -151,6 +148,7 @@ export async function scanLeadWebsiteForMeta(websiteUrl, businessName) {
                 googleTransparencyUrl: fallbackGoogle,
                 runningAds: false,
                 adPlatforms: [],
+                scanFailed: true,
             };
         }
         const html = await res.text();
@@ -174,6 +172,7 @@ export async function scanLeadWebsiteForMeta(websiteUrl, businessName) {
             googleTransparencyUrl: fallbackGoogle,
             runningAds: false,
             adPlatforms: [],
+            scanFailed: true,
         };
     }
 }

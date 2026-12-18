@@ -7,6 +7,7 @@ import { runtimeConfig } from './config/runtimeConfig.js';
 import { setupSockets } from './sockets/index.js';
 import { logger } from './services/logger.js';
 import { providersService } from './modules/providers/service.js';
+import { startSocialScheduler } from './modules/social/service.js';
 
 async function bootstrap() {
   try {
@@ -32,6 +33,9 @@ async function bootstrap() {
     } catch (initErr: any) {
       console.warn('⚠️  [Config/Providers Init Notice]:', initErr?.message || initErr);
     }
+
+    // Auto-scan Reddit / Twitter watches every 15 minutes
+    startSocialScheduler();
 
     // 3. Create HTTP server & Socket.IO
     const httpServer = http.createServer(app);

@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { emailService } from './service.js';
+import { emailService, isEmailProviderConfigured } from './service.js';
 
 export class EmailController {
   async send(req: Request, res: Response): Promise<void> {
@@ -26,6 +26,44 @@ export class EmailController {
     }
   }
 
+  async bulkPreview(req: Request, res: Response): Promise<void> {
+    try {
+      const { audience = 'not_emailed', leadIds, limit } = req.body || {};
+      const targets = await emailService.resolveBulkAudience(audience, leadIds, Math.min(Number(limit) || 100, 200));
+      res.json({
+        success: true,
+        data: {
+          count: targets.length,
+          sample: targets.slice(0, 5).map((t) => ({ name: t.name, email: t.email })),
+          providerConfigured: await isEmailProviderConfigured(),
+        },
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  }
+
+  async bulkSend(req: Request, res: Response): Promise<void> {
+    try {
+      const { audience = 'not_emailed', leadIds, limit, subject, bodyText } = req.body || {};
+      if (!subject || !bodyText) {
+        res.status(400).json({ success: false, error: 'Subject and message are required' });
+        return;
+      }
+      const result = await emailService.startBulkSend({
+        userId: req.user?.id || 'system',
+        audience,
+        leadIds,
+        limit: Number(limit) || 100,
+        subject,
+        bodyText,
+      });
+      res.json({ success: true, data: result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  }
+
   async list(req: Request, res: Response): Promise<void> {
     try {
       const leadId = req.query.leadId as string | undefined;
@@ -34,6 +72,15 @@ export class EmailController {
         userId: req.user?.role === 'sales' ? req.user.id : undefined,
       });
       res.json({ success: true, data: result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  }
+
+  async refreshStatus(req: Request, res: Response): Promise<void> {
+    try {
+      const data = await emailService.refreshStatus(String(req.params.id));
+      res.json({ success: true, data });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }

@@ -1,4 +1,4 @@
-import { emailService } from './service.js';
+import { emailService, isEmailProviderConfigured } from './service.js';
 export class EmailController {
     async send(req, res) {
         try {
@@ -15,6 +15,44 @@ export class EmailController {
                 bodyText,
                 bodyHtml,
                 templateId,
+            });
+            res.json({ success: true, data: result });
+        }
+        catch (err) {
+            res.status(500).json({ success: false, error: err.message });
+        }
+    }
+    async bulkPreview(req, res) {
+        try {
+            const { audience = 'not_emailed', leadIds, limit } = req.body || {};
+            const targets = await emailService.resolveBulkAudience(audience, leadIds, Math.min(Number(limit) || 100, 200));
+            res.json({
+                success: true,
+                data: {
+                    count: targets.length,
+                    sample: targets.slice(0, 5).map((t) => ({ name: t.name, email: t.email })),
+                    providerConfigured: await isEmailProviderConfigured(),
+                },
+            });
+        }
+        catch (err) {
+            res.status(500).json({ success: false, error: err.message });
+        }
+    }
+    async bulkSend(req, res) {
+        try {
+            const { audience = 'not_emailed', leadIds, limit, subject, bodyText } = req.body || {};
+            if (!subject || !bodyText) {
+                res.status(400).json({ success: false, error: 'Subject and message are required' });
+                return;
+            }
+            const result = await emailService.startBulkSend({
+                userId: req.user?.id || 'system',
+                audience,
+                leadIds,
+                limit: Number(limit) || 100,
+                subject,
+                bodyText,
             });
             res.json({ success: true, data: result });
         }

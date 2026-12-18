@@ -1,3 +1,4 @@
+import { notifyDiscord } from '../../services/discord.js';
 import { prisma } from '../../db/prisma.js';
 import { geminiProvider } from '../../integrations/ai/gemini.js';
 import { keyPool } from '../../services/keyPool.js';
@@ -206,6 +207,8 @@ export class ProposalsService {
         data: { viewedAt: new Date(), status: proposal.status === 'draft' ? 'sent' : proposal.status },
       });
 
+      notifyDiscord({ title: '👀 Proposal viewed by client', description: proposal.title });
+
       await prisma.leadEvent.create({
         data: {
           leadId: proposal.leadId,
@@ -248,6 +251,13 @@ export class ProposalsService {
         acceptedAt,
         notes: clientNotes ? `${proposal.notes || ''}\nClient feedback: ${clientNotes}`.trim() : proposal.notes,
       },
+    });
+
+    notifyDiscord({
+      title: action === 'accept' ? '🎉 Proposal ACCEPTED' : '❌ Proposal rejected',
+      description: proposal.title,
+      color: action === 'accept' ? 0x10b981 : 0xef4444,
+      fields: [{ name: 'Amount', value: `${proposal.totalAmount} ${proposal.currency}`, inline: true }, ...(clientNotes ? [{ name: 'Client note', value: clientNotes }] : [])],
     });
 
     // If accepted, advance lead status to 'won'

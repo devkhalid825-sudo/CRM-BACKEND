@@ -3,6 +3,8 @@ import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import { env } from './config/bootstrap.js';
+import { isAllowedOrigin } from './config/origins.js';
+import { apiRateLimiter } from './middleware/rateLimit.js';
 import { authRoutes } from './modules/auth/routes.js';
 import { userRoutes } from './modules/users/routes.js';
 import { providerRoutes, keyRoutes } from './modules/providers/routes.js';
@@ -22,6 +24,8 @@ import { commsRoutes } from './modules/comms/routes.js';
 import { taskRoutes } from './modules/tasks/routes.js';
 import { whatsAppRoutes } from './modules/whatsapp/routes.js';
 import { aiRoutes } from './modules/ai/routes.js';
+import { socialRoutes } from './modules/social/routes.js';
+import { portalRoutes } from './modules/portal/routes.js';
 import { errorHandler } from './middleware/errorHandler.js';
 
 export const app = express();
@@ -31,35 +35,15 @@ app.set('trust proxy', 1);
 app.use(
   helmet({
     contentSecurityPolicy: false,
+    crossOriginResourcePolicy: { policy: 'same-site' },
+    referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+    hsts: { maxAge: 31536000, includeSubDomains: true },
   })
 );
 
-const allowedOrigins = [
-  env.CLIENT_ORIGIN,
-  'http://localhost:5173',
-  'http://localhost:3000',
-  'http://muhammadkhalid.work.gd',
-  'https://muhammadkhalid.work.gd',
-].filter(Boolean);
-
 app.use(
   cors({
-    origin: (origin, callback) => {
-      // Allow requests with no origin (e.g. mobile apps, curl, server-to-server)
-      if (!origin) return callback(null, true);
-
-      if (
-        allowedOrigins.includes(origin) ||
-        origin.includes('localhost') ||
-        origin.includes('127.0.0.1') ||
-        origin.includes('muhammadkhalid.work.gd')
-      ) {
-        return callback(null, true);
-      }
-
-      // Permissive fallback for other origins
-      return callback(null, true);
-    },
+    origin: (origin, callback) => callback(null, isAllowedOrigin(origin)),
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Cookie', 'X-Requested-With', 'Accept'],
@@ -67,6 +51,7 @@ app.use(
 );
 
 app.use(cookieParser());
+app.disable('x-powered-by');
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
@@ -74,6 +59,9 @@ app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', time: new Date().toISOString() });
 });
+
+// Global API rate limit (per IP)
+app.use('/api', apiRateLimiter);
 
 // Mount modules (Phase 1, Phase 2 & Phase 3)
 app.use('/api/auth', authRoutes);
@@ -95,6 +83,8 @@ app.use('/api/comms', commsRoutes);
 app.use('/api/tasks', taskRoutes);
 app.use('/api/whatsapp', whatsAppRoutes);
 app.use('/api/ai', aiRoutes);
+app.use('/api/social', socialRoutes);
+app.use('/api/portal', portalRoutes);
 app.use('/api', chatRoutes);
 
 // Global Error Handler

@@ -5,9 +5,11 @@ export interface CreateJobInput {
     categoryId: string;
     providerId?: string;
     keyId?: string;
+    radiusKm?: number;
 }
 export declare const COMPETITOR_NEGATIVE_KEYWORDS: string[];
 export declare function isCompetitorOrSelfBuilder(name: string, category?: string, website?: string): boolean;
+export declare const MAX_SEARCH_RADIUS_KM = 50;
 export declare class FinderService {
     /**
      * Estimates total requests and expected leads before starting

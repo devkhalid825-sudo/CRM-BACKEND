@@ -4,7 +4,7 @@ import { meetingsService } from './service.js';
 export class MeetingsController {
   async schedule(req: Request, res: Response): Promise<void> {
     try {
-      const { leadId, title, startTime, endTime, meetLink, notes } = req.body;
+      const { leadId, title, startTime, endTime, meetLink, notes, inviteEmail, guestName } = req.body;
       if (!title || !startTime) {
         res.status(400).json({ success: false, error: 'title and startTime are required' });
         return;
@@ -18,11 +18,22 @@ export class MeetingsController {
         endTime: endTime ? new Date(endTime) : undefined,
         meetLink,
         notes,
+        inviteEmail,
+        guestName,
       });
 
       res.json({ success: true, data: meeting });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
+    }
+  }
+
+  async invite(req: Request, res: Response): Promise<void> {
+    try {
+      const result = await meetingsService.resendInvite(String(req.params.id), req.user?.id || 'system', req.body?.email);
+      res.json({ success: true, data: result });
+    } catch (err: any) {
+      res.status(err.statusCode || err.status || 500).json({ success: false, error: err.message });
     }
   }
 

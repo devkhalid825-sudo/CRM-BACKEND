@@ -18,6 +18,8 @@ export interface AdDetectionResult {
     googleTransparencyUrl: string;
     runningAds: boolean;
     adPlatforms: string[];
+    scanFailed?: boolean;
+    pixelMaybeViaGtm?: boolean;
 }
 /**
  * Checks an HTML string for Meta/Facebook & Google Ads tracking tags, pixels and social links

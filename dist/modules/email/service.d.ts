@@ -22,7 +22,26 @@ export interface AddEmailAccountInput {
     credentials: Record<string, any>;
     isDefault?: boolean;
 }
+export declare function isEmailProviderConfigured(): Promise<boolean>;
+export type BulkAudience = 'not_emailed' | 'all' | 'status_new' | 'selected';
 export declare class EmailService {
+    /** Leads that have at least one valid email, filtered by audience */
+    resolveBulkAudience(audience: BulkAudience, leadIds?: string[], limit?: number): Promise<{
+        id: string;
+        name: string;
+        email: string;
+    }[]>;
+    /** Sends in the background (slowly, to protect sender reputation). Returns the number queued. */
+    startBulkSend(input: {
+        userId: string;
+        audience: BulkAudience;
+        leadIds?: string[];
+        limit?: number;
+        subject: string;
+        bodyText: string;
+    }): Promise<{
+        queued: number;
+    }>;
     /**
      * Seed default sales email templates if none exist
      */
